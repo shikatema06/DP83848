@@ -53,6 +53,17 @@ static AD7767_Ch_t s_ch[AD7767_CH_COUNT];
  * 让 skip% 失去"DRDY 占空比实测"的含义。 */
 static volatile uint8_t s_armed;
 
+/* ---- 三路 DRDY 同步性诊断的状态 (见 ad7767.h 顶部说明) ----
+ * s_sync 只由 PH12 的 EXTI 回调写、命令路径只读 -> 单写者, 不需要临界区。 */
+static AD7767_SyncDiag_t  s_sync;
+static volatile uint8_t   s_sync_running;
+/* CH3 的 DRDY 硬件实际仍在 PA15 (PE8 未飞线), 所以这里不能复用
+ * DRDY_AD7767_3_* 宏(那是 PE8)。飞线后调 AD7767_SyncSetCh3Pin() 即可。 */
+static GPIO_TypeDef      *s_sync_ch3_port = GPIOA;
+static uint16_t           s_sync_ch3_pin  = GPIO_PIN_15;
+
+static void sync_sample_isr(void);
+
 const volatile AD7767_Ch_t *AD7767_GetCh(uint8_t ch)
 {
     if (ch >= AD7767_CH_COUNT)
@@ -630,6 +641,18 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
     /* 覆盖 HAL 的 __weak 空实现。PR 已由 stm32f4xx_it.c 里的
      * HAL_GPIO_EXTI_IRQHandler() "读-清-回调" 清掉;
      * 这里绝对不能再写 EXTI->PR: 会顺手清掉"回调执行期间刚到达的沿"(丢触发)。 */
+
+    if (s_sync_running != 0U)
+    {
+        /* 诊断期间只处理 PH12 的沿, 且**绝不进采集路径**:
+         * 一个 DRDY 窗口只能读一次, 诊断去读 SPI 会把采集数据污染成 0x000000。 */
+        if (GPIO_Pin == DRDY_AD7767_2_Pin)
+        {
+            sync_sample_isr();
+        }
+        return;
+    }
+
     AD7767_OnDrdyPin(GPIO_Pin);
 }
 
@@ -650,6 +673,142 @@ void AD7767_DrdyIrqSetEnable(uint8_t enable)
         HAL_NVIC_DisableIRQ(EXTI15_10_IRQn);
         HAL_NVIC_DisableIRQ(EXTI9_5_IRQn);
     }
+}
+
+
+/* -------------------------------------------------------------------------- */
+/*  三路 DRDY 同步性诊断 (2026-10-22)                                          */
+/* -------------------------------------------------------------------------- */
+/*  判读逻辑在 tcp_echoserver.c 的 sync 命令里; 这里只负责"采样 + 记账"。 */
+
+void AD7767_SyncSetCh3Pin(GPIO_TypeDef *port, uint16_t pin)
+{
+    if ((port != NULL) && (pin != 0U))
+    {
+        s_sync_ch3_port = port;
+        s_sync_ch3_pin  = pin;
+    }
+}
+
+void AD7767_SyncInit(void)
+{
+    GPIO_InitTypeDef gi;
+
+    /* PA15 复位后是 JTDI(上拉输入), 但"依赖复位默认值"不可靠: 显式配成输入+上拉。
+     * 不写进 .ioc(否则 CubeMX 重生成会改回去), 也不影响 SWD(只用 PA13/PA14)。
+     * GPIOE 时钟一并打开, 将来把 DRDY 飞到 PE8 时同一份代码不用改。 */
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOE_CLK_ENABLE();
+
+    gi.Pin       = s_sync_ch3_pin;
+    gi.Mode      = GPIO_MODE_INPUT;
+    gi.Pull      = GPIO_PULLUP;
+    gi.Speed     = GPIO_SPEED_FREQ_LOW;
+    gi.Alternate = 0U;
+    HAL_GPIO_Init(s_sync_ch3_port, &gi);
+}
+
+/**
+ * @brief 一次 PH12 下降沿里的采样: 看另两路"到了没、晚几档"
+ * @note  只在诊断中断里调用。全程只读 IDR, 不碰 SPI/CS,
+ *        所以既不会打断采集, 也不会有"同窗口读两次"的问题。
+ *        每轮约 4~6 个周期 -> 一档约 60ns, 16 档覆盖约 1us。
+ */
+static void sync_sample_isr(void)
+{
+    uint8_t  n1 = 0xFFu;      /* CH1(PG15) 首次变低的轮次 */
+    uint8_t  n3 = 0xFFu;      /* CH3(PA15) 首次变低的轮次 */
+    uint8_t  i;
+    uint32_t combo = 0U;
+
+    /* 进入瞬间的组合: 距边沿约 1~2us(HAL 回调链开销)。
+     * 若三路真同步, 另两路早已为低 -> combo 恒为 3。 */
+    if ((GPIOG->IDR & DRDY_AD7767_1_Pin) == 0U)        { combo |= 2U; }
+    if ((s_sync_ch3_port->IDR & s_sync_ch3_pin) == 0U) { combo |= 1U; }
+
+    s_sync.combo[combo]++;
+    s_sync.total_edges++;
+
+    for (i = 0U; i < AD7767_SYNC_SKEW_MAX; i++)
+    {
+        if ((n1 == 0xFFu) && ((GPIOG->IDR & DRDY_AD7767_1_Pin) == 0U))
+        {
+            n1 = i;
+        }
+        if ((n3 == 0xFFu) && ((s_sync_ch3_port->IDR & s_sync_ch3_pin) == 0U))
+        {
+            n3 = i;
+        }
+        if ((n1 != 0xFFu) && (n3 != 0xFFu))
+        {
+            break;      /* 两路都到了, 后面不用再采 */
+        }
+    }
+
+    if (n1 == 0xFFu) { s_sync.no_ch1++; } else { s_sync.skew1[n1]++; }
+    if (n3 == 0xFFu) { s_sync.no_ch3++; } else { s_sync.skew3[n3]++; }
+
+    /* 分窗累计: 每 WIN_EDGES 个触发切一格, 用于观察"相位是否随时间滑动"。
+     * 窗口满了就不再记(总 combo 仍然在累计), 避免越界。 */
+    if (s_sync.win_cnt < AD7767_SYNC_WIN_MAX)
+    {
+        if (combo == 3U)
+        {
+            s_sync.win_ll[s_sync.win_cnt]++;
+        }
+
+        s_sync.win_edges++;
+        if (s_sync.win_edges >= AD7767_SYNC_WIN_EDGES)
+        {
+            s_sync.win_edges = 0U;
+            s_sync.win_cnt++;
+        }
+    }
+}
+
+void AD7767_SyncStart(void)
+{
+    memset(&s_sync, 0, sizeof(s_sync));
+
+    AD7767_SyncInit();
+
+    /* 只留 PH12(EXTI12) 触发: 屏蔽 PG15(line15) 与 PE8(line8)。
+     * 否则 PG15 每秒仍打 32k 次空中断, 既浪费又会打乱统计。
+     * 注意 IMR 的位号 = 引脚号, 所以可直接用引脚宏当掩码。 */
+    EXTI->IMR &= ~((uint32_t)DRDY_AD7767_1_Pin | (uint32_t)DRDY_AD7767_3_Pin);
+    EXTI->PR   = (uint32_t)(DRDY_AD7767_1_Pin | DRDY_AD7767_2_Pin | DRDY_AD7767_3_Pin);
+
+    HAL_NVIC_ClearPendingIRQ(EXTI15_10_IRQn);
+    HAL_NVIC_ClearPendingIRQ(EXTI9_5_IRQn);
+    HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);    /* PH12 在这个向量里, 必须开 */
+    HAL_NVIC_DisableIRQ(EXTI9_5_IRQn);     /* PE8 无信号, 关掉省干扰 */
+
+    s_sync_running = 1U;
+}
+
+void AD7767_SyncStop(void)
+{
+    s_sync_running = 0U;
+
+    /* 恢复 PG15/PE8 的触发能力, 并清掉屏蔽期间积压的沿,
+     * 否则恢复采集的瞬间会补进一串假触发。 */
+    EXTI->IMR |= (uint32_t)(DRDY_AD7767_1_Pin | DRDY_AD7767_3_Pin);
+    EXTI->PR   = (uint32_t)(DRDY_AD7767_1_Pin | DRDY_AD7767_2_Pin | DRDY_AD7767_3_Pin);
+
+    HAL_NVIC_ClearPendingIRQ(EXTI15_10_IRQn);
+    HAL_NVIC_ClearPendingIRQ(EXTI9_5_IRQn);
+
+    /* NVIC 不在这里打开: 采集恢复由调用方的 w2_pipeline_resume() 负责。 */
+}
+
+uint8_t AD7767_SyncIsRunning(void)
+{
+    return s_sync_running;
+}
+
+const AD7767_SyncDiag_t *AD7767_SyncGet(void)
+{
+    return &s_sync;
 }
 
 

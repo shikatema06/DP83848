@@ -647,6 +647,34 @@ static int clamp_len(int n, int cap)
   return n;
 }
 
+/* 同步性诊断的启动时刻 (两枪法用, 不能阻塞等待) */
+static uint32_t s_sync_t0;
+
+/**
+ * @brief 直方图分位数: 返回第 pct 百分位落在哪一档
+ * @note  只为把 16 档 skew 直方图压成一个可打印的数, 不追求统计严谨。
+ */
+static uint8_t hist_pct(const uint32_t *h, uint8_t n, uint32_t total, uint32_t pct)
+{
+  uint32_t acc = 0U;
+  uint32_t thr;
+  uint8_t  i;
+
+  if (total == 0U)
+    return 0U;
+
+  thr = (uint32_t)(((uint64_t)total * pct) / 100ULL);
+
+  for (i = 0U; i < n; i++)
+  {
+    acc += h[i];
+    if (acc >= thr)
+      return i;
+  }
+
+  return (uint8_t)(n - 1U);
+}
+
 static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t len)
 {
   char cmd[32];
@@ -686,6 +714,8 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
       "  drop     - Drop statistics\r\n"
       "  adc      - Read 3x AD7767, 8 samples/ch, raw 24-bit\r\n"
       "  trig     - DRDY edge rate (W2 Step4: expect 32k/s on CH2/CH3)\r\n"
+      "  sync     - 3x DRDY skew diag: 1st call starts, 2nd (>=10s) reports\r\n"
+      "  syncend  - abort sync diag and resume acquisition\r\n"
       "  dwt      - DWT cycle counter self-test (W2 debug)\r\n"
       "  help/?   - This help\r\n"
       "  <other>  - Echo back\r\n"
@@ -1018,6 +1048,137 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
 
         resp_len = used;
       }
+    }
+  }
+  else if (strcmp(cmd, "sync") == 0)
+  {
+    /* 三路 DRDY 同步性诊断 (2026-10-22)。
+     * 两枪法: 本函数跑在 lwIP 收包上下文, 阻塞 10s 会拖死 TCP 状态机。
+     *
+     * 第 1 枪: 停采集 -> 唤醒器件 -> 启动诊断(只留 PH12 触发)
+     * 第 2 枪(>=10s): 出统计 -> 停诊断 -> 恢复采集
+     *
+     * 主判据是"跨窗口漂移"而非单次时差: 不同源在某一瞬间也可能刚好重合,
+     * 但频差会让相位持续滑动, 必然在窗口之间体现为全低占比变化。 */
+    if (AD7767_SyncIsRunning() == 0U)
+    {
+      w2_pipeline_pause();        /* 关 EXTI/TIM6: 采集与诊断不能同时跑 */
+      AD7767_InitAll();           /* 三片默认 PowerDown, 不唤醒就没有 DRDY */
+      AD7767_SyncStart();         /* 内部重开 EXTI15_10, 但只留 PH12 */
+      s_sync_t0 = AD7767_NowCycles();
+      resp_len = snprintf(response, sizeof(response),
+        "sync: started, acquisition PAUSED.\r\n"
+        "send 'sync' again after >=10s ('syncend' to abort)\r\n");
+    }
+    else
+    {
+      const AD7767_SyncDiag_t *d = AD7767_SyncGet();
+      uint32_t dus = (uint32_t)((AD7767_NowCycles() - s_sync_t0) / AD7767_CYC_PER_US);
+
+      if (dus < 10000000UL)
+      {
+        resp_len = snprintf(response, sizeof(response),
+          "sync: only %lu ms, need >=10s (still sampling)\r\n",
+          (unsigned long)(dus / 1000UL));
+      }
+      else if (d->total_edges == 0U)
+      {
+        AD7767_SyncStop();
+        w2_pipeline_resume();
+        resp_len = snprintf(response, sizeof(response),
+          "sync: NO-DATA, 0 edges in %lu ms.\r\n"
+          "check: 'adc' ran? PH12 wired? device powered?\r\n",
+          (unsigned long)(dus / 1000UL));
+      }
+      else
+      {
+        uint32_t e    = d->total_edges;
+        uint32_t ll   = d->combo[3];
+        uint32_t c2   = d->combo[2];
+        uint32_t cmax = ll;
+        uint32_t llpm, c2pm, otherpm, cmaxpm;
+        uint32_t s1n  = e - d->no_ch1;
+        uint32_t s3n  = e - d->no_ch3;
+        uint32_t wmin = 0xFFFFFFFFUL, wmax = 0U, wdrift = 0U;
+        uint8_t  p1, p3, i;
+        const char *verdict;
+
+        if (d->combo[2] > cmax) { cmax = d->combo[2]; }
+        if (d->combo[1] > cmax) { cmax = d->combo[1]; }
+        if (d->combo[0] > cmax) { cmax = d->combo[0]; }
+
+        llpm   = (uint32_t)(((uint64_t)ll   * 100000ULL) / e);
+        c2pm   = (uint32_t)(((uint64_t)c2   * 100000ULL) / e);
+        cmaxpm = (uint32_t)(((uint64_t)cmax * 100000ULL) / e);
+        otherpm = 100000UL - llpm - c2pm;      /* c1 + c0 合并显示 */
+        p1 = hist_pct(d->skew1, AD7767_SYNC_SKEW_MAX, s1n, 99U);
+        p3 = hist_pct(d->skew3, AD7767_SYNC_SKEW_MAX, s3n, 99U);
+
+        for (i = 0U; i < d->win_cnt; i++)
+        {
+          uint32_t r = (uint32_t)(((uint64_t)d->win_ll[i] * 100000ULL) / AD7767_SYNC_WIN_EDGES);
+          if (r < wmin) { wmin = r; }
+          if (r > wmax) { wmax = r; }
+        }
+        if (d->win_cnt > 0U)
+        {
+          wdrift = (uint32_t)((wmax - wmin) / 100U);   /* 单位 0.01% */
+        }
+
+        /* 先排"CH3 根本没信号", 否则会被误读成固定偏移(这是最危险的误判)。 */
+        if ((uint64_t)d->no_ch3 * 100ULL >= (uint64_t)e * 95ULL)
+        {
+          verdict = "NO-EDGE (CH3 never low)";
+        }
+        else if ((llpm >= 99500U) && (p1 <= 2U) && (p3 <= 2U) && (wdrift <= 100U))
+        {
+          verdict = "LOCKED (same clock)";
+        }
+        else if ((cmaxpm >= 99000U) && (wdrift <= 100U))
+        {
+          verdict = "FIXED-SKEW (constant offset)";
+        }
+        else
+        {
+          verdict = "DRIFTING (not same source)";
+        }
+
+        AD7767_SyncStop();
+
+        resp_len = snprintf(response, sizeof(response),
+          "sync: %lu ms edges=%lu\r\n"
+          " combo: LL=%lu.%02lu%% c2=%lu.%02lu%% other=%lu.%02lu%%\r\n"
+          " skew1: p99=%u(%uns) n=%lu  skew3: p99=%u(%uns) n=%lu\r\n"
+          " win=%u drift=%lu.%02lu%%\r\n"
+          " verdict: %s\r\n",
+          (unsigned long)(dus / 1000UL), (unsigned long)e,
+          (unsigned long)(llpm / 1000UL), (unsigned long)((llpm % 1000UL) / 10UL),
+          (unsigned long)(c2pm / 1000UL), (unsigned long)((c2pm % 1000UL) / 10UL),
+          (unsigned long)(otherpm / 1000UL), (unsigned long)((otherpm % 1000UL) / 10UL),
+          (unsigned)p1, (unsigned)(p1 * AD7767_SYNC_TICK_NS), (unsigned long)s1n,
+          (unsigned)p3, (unsigned)(p3 * AD7767_SYNC_TICK_NS), (unsigned long)s3n,
+          (unsigned)d->win_cnt,
+          (unsigned long)(wdrift / 100UL), (unsigned long)(wdrift % 100UL),
+          verdict);
+
+        w2_pipeline_resume();
+      }
+    }
+  }
+  else if (strcmp(cmd, "syncend") == 0)
+  {
+    /* 兜底退出: 防止忘记发第二枪导致采集一直停着。 */
+    if (AD7767_SyncIsRunning() != 0U)
+    {
+      AD7767_SyncStop();
+      w2_pipeline_resume();
+      resp_len = snprintf(response, sizeof(response),
+        "sync: aborted, acquisition resumed\r\n");
+    }
+    else
+    {
+      resp_len = snprintf(response, sizeof(response),
+        "sync: not running\r\n");
     }
   }
   else

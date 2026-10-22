@@ -141,6 +141,52 @@ typedef struct{
 
 }AD7767_Ch_t;
 
+/* ---- 三路 DRDY 同步性诊断 (2026-10-22) ------------------------------------
+ * 目的: 验证"三路共用 CH3 时钟"之后, 三路 DRDY 是否真正同时到达。
+ *
+ * 【为什么只能读电平, 不能给三路各配中断】
+ *   CH1(PG15) 与 CH3(硬件实际仍在 PA15) 只能映射到同一条 EXTI line15,
+ *   EXTI->EXTICR 一次只能选一个端口; PE8 飞线未完成(LED 未拆)。
+ *   故以 CH2(PH12/EXTI12) 的下降沿为唯一时间零点, 在中断里直接读另外两路 IDR。
+ *   不改硬件、不改 .ioc、不动 CubeMX 生成文件。
+ *
+ * 【为什么必须分窗口统计】
+ *   单次时差小不代表同源 —— 不同源在某一瞬间也可能恰好重合。
+ *   22.6ppm 的频差会让相位每秒滑约 0.72 个完整周期(此前 TIM6 与 TCXO 的拍频
+ *   就是这样, 约 1.4s 滑过 31.25us), 必然在"窗口之间"体现为全低占比变化。
+ *   所以主证据是跨窗口漂移, 时差直方图只是辅助。 */
+#define AD7767_SYNC_WIN_MAX     12u      /* 最多 12 个窗口 */
+#define AD7767_SYNC_WIN_EDGES   160000u  /* 每窗口触发数 = 32k * 5s */
+#define AD7767_SYNC_SKEW_MAX    16u      /* 时差直方图 16 档, 每档约 60ns */
+
+typedef struct {
+    uint32_t total_edges;                        /* 自启动以来触发总数 */
+    uint32_t combo[4];                           /* bit1=CH1(PG15)已低, bit0=CH3(PA15)已低 */
+    uint32_t skew1[AD7767_SYNC_SKEW_MAX];        /* CH1 首次变低的轮次 */
+    uint32_t skew3[AD7767_SYNC_SKEW_MAX];        /* CH3 首次变低的轮次 */
+    uint32_t no_ch1;                             /* 16 轮内 CH1 从未变低 */
+    uint32_t no_ch3;                             /* 16 轮内 CH3 从未变低 -> 没接/没输出 */
+    uint32_t win_ll[AD7767_SYNC_WIN_MAX];        /* 每窗口"两路都低"计数 */
+    uint32_t win_edges;                          /* 当前窗口已累计触发数 */
+    uint8_t  win_cnt;                            /* 已完成窗口数 */
+} AD7767_SyncDiag_t;
+
+/* 把 CH3 的 DRDY 脚配成输入上拉。默认 GPIOA/PIN15(硬件现状);
+ * 以后把 DRDY 飞到 PE8 后, 只需在启动阶段调一次 SyncSetCh3Pin(GPIOE, GPIO_PIN_8)。 */
+void AD7767_SyncInit(void);
+void AD7767_SyncSetCh3Pin(GPIO_TypeDef *port, uint16_t pin);
+
+/* 开始/停止诊断。Start 会清统计并把 EXTI->IMR 收窄到只留 PH12;
+ * Stop 恢复 PG15/PE8 的 IMR 位并清 PR 残留。
+ * 调用方(tcp_echoserver)必须先 w2_pipeline_pause(), 否则采集与诊断互相干扰。 */
+void AD7767_SyncStart(void);
+void AD7767_SyncStop(void);
+uint8_t AD7767_SyncIsRunning(void);
+const AD7767_SyncDiag_t *AD7767_SyncGet(void);
+
+/* 完成一个 60ns 档 - 由时差直方图的下标换算成纳秒 (仅用于显示) */
+#define AD7767_SYNC_TICK_NS     60u
+
 void AD7767_InitAll(void);
 void AD7767_PowerDownAll(void);
 void AD7767_Sync(uint8_t ch);
