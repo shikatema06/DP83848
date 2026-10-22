@@ -13,6 +13,5 @@ backup_*/
 # 运行时产物（可由源码重建，不入库）
 tools/tcp_capture/logs/
 tools/tcp_capture/status.json
-releases/*/bin/
 
 !.settings
