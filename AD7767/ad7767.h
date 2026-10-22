@@ -2,15 +2,92 @@
 #define AD7767_DRIVER_H
 
 #include "stm32f4xx_hal.h"
+#include <stdint.h>
 
 #define AD7767_CH_COUNT   3
 #define AD7767_CH1        0
 #define AD7767_CH2        1
 #define AD7767_CH3        2
+/* ---------- W2 采集管道（口径③：32 个触发事件 = 1 ms 窗口） ---------- */
+#define AD7767_BLK_TRIG    32u   /* 每块的触发事件数 */
+#define AD7767_FRAME_PTS   80u   /* 每帧点数 */
+#define AD7767_CYC_PER_US  168u  /* SYSCLK 168 MHz -> 1 µs = 168 拍（仅用于显示换算） */
+
+/* ---- CH1 触发源选择 (2026-10-21) ----
+ * 1 = PG15/EXTI15 硬件下降沿触发（当前方案）:
+ *       硬件前提: PG15 接 EXTI15; CH3 的 DRDY 改接 PE8(EXTI8) 以腾出 line15。
+ *       三路全部"由各自器件的 DRDY 边沿触发", 相位与器件锁死, 不会再出现
+ *       TIM6 与 TCXO 的 22.6ppm 拍频导致的 24bit 比特窗口错位。
+ * 0 = TIM6 每 31.25us 轮询 + PG15 电平门控（旧方案, 仅作回退）:
+ *       注意: 该方案下 CH3 必须回到 PA15/EXTI15 —— 硬件已改线时不要用这种方式。
+ * 改动只影响"谁来触发读", 不改帧格式/口径③/点数。 */
+#ifndef AD7767_CH1_USE_EXTI
+#define AD7767_CH1_USE_EXTI  1
+#endif
+
+/* ---- 坏值抑制参数 (2026-10-19 起, 2026-10-21 阈值改自适应) ----
+ * 现象: CH1 读相位滑到 DRDY 更新边界时, 读出的 24bit 是"正确码的 1/2/8 位
+ *       循环移位", 块值会跳到 ±8M LSB(台阶状), 而 late/ready 抓不到。
+ *
+ * AD7767_TRIM_MIN_CNT: 少于这么多样本就不剔极值。
+ *
+ * 【门限自适应】2026-10-21 实测教训: 固定 20k 在"安静的 10-19 数据"上正确
+ * (干净段 |Δ| p99.9 只有 2.2k), 但把探头接到另一个源后真实 1ms 步进变大,
+ * 于是几乎每块都被否决 -> 保持 100ms 才重锁 -> 输出变成"每 100ms 一跳"的
+ * 台阶(实测 flat-frames 42/60、|Δ| p50=0)。所以改成按"实测步进"自动定标:
+ *     thr = clamp(AD7767_OUTLIER_GAIN × EMA(|Δ| 已接受块), BASE, MAX)
+ * 输入安静 -> 回落到 BASE(严, 和原来一样); 输入噪声大 -> 自动放大, 但封顶
+ * MAX=1M —— 仍低于最小的人工伪影(k=8 字节旋转那档约 1.4M)。
+ * AD7767_OUTLIER_WARMUP: 预热块数, 期间用 MAX 当门限先把噪声水平学出来
+ *   (预热期仍然挡住 >MAX 的伪影, 所以不会把 EMA 教坏)。
+ * AD7767_OUTLIER_AGREE / CONFIRM: 真正的保护在这里 —— 坏值是"台阶",
+ *   实测只持续 6~66 块, 达不到 CONFIRM(100 块=100ms), 所以不会被误锁;
+ *   真实跳变最迟 100ms 后跟上去。
+ * AD7767_HOLD_FORCE: 兜底, 卡住超过 4s 强制重锁(防死锁)。 */
+#define AD7767_TRIM_MIN_CNT      8u
+#define AD7767_OUTLIER_LSB_BASE  20000
+#define AD7767_OUTLIER_LSB_MAX   1000000
+#define AD7767_OUTLIER_GAIN      8
+#define AD7767_OUTLIER_WARMUP    32u
+#define AD7767_OUTLIER_AGREE     50000
+#define AD7767_OUTLIER_CONFIRM   100u
+#define AD7767_HOLD_FORCE        4000u
+
+/* ---- 输出位宽 (2026-10-22 新增) ----
+ * 24 = AD7767 原生 24bit (默认, 之前的全部行为)
+ * 19 = 旧单探头系统兼容模式: 把 1ms 块的 24bit 码值算术右移 5 位再送出去,
+ *      与旧系统 CSV 的 raw 列完全同刻度 (旧文件本身就是 24bit>>5 的结果)。
+ *
+ * 【为什么移位只能放在"出口"而不能放在驱动内部】
+ * 上面那组离群门门限 (LSB_BASE/MAX/AGREE) 是 24bit 量纲的, 是 2026-10-21
+ * 反复踩坑调出来的 (固定 20k 会把 70% 的帧按成台阶)。如果把移位放进驱动,
+ * 块值和门限一起缩小 32 倍 -> 门限相对信号变成 32 倍过严 -> 数据被按成
+ * "每 100ms 一跳"的台阶, 这是实打实的坑。
+ * 所以: 驱动内部(块平均/剔极值/离群门)全部保持 24bit, 只在"送出去"这一步
+ * 缩一次。数据本身不受影响, 只是输出的码值刻度变了。
+ *
+ * 【代价, 必须知道】
+ * 19bit 模式下 1 LSB = 32 * 0.596 uV = 19.07 uV, 量化分辨率差 32 倍;
+ * 而且右移是"向下取整"(负数也向 -inf), 会引入一个 1 LSB 量级的截断台阶。
+ * 这正是旧系统本底比新系统高的原因 —— 本测试就是为了复现这个行为。 */
+#ifndef AD7767_STREAM_BITS
+#define AD7767_STREAM_BITS  19
+#endif
+#define AD7767_STREAM_SHIFT  (24 - AD7767_STREAM_BITS)   /* 0(原生) 或 5(旧系统兼容) */
+
+/* 移位用无符号右移实现: 负数的补码高位全是 1, 逻辑右移 = 算术右移(floor),
+ * 但行为完全由标准定义, 不依赖"负数右移是算术的"这一实现定义行为。 */
+static inline int32_t AD7767_ApplyStreamBits(int32_t v)
+{
+    return (AD7767_STREAM_SHIFT > 0)
+         ? (int32_t)((uint32_t)v >> AD7767_STREAM_SHIFT)
+         : v;
+}
 
 typedef enum {
     AD7767_OK = 0,
     AD7767_ERR_NOT_READY,   /* DRDY 未就绪 → 本次跳过（"宁少不错"，D-05） */
+    AD7767_ERR_LATE,        /*读取数据过程中DRDY变高*/
     AD7767_ERR_TIMEOUT,     /* SPI 等待超时（DWT 计数） */
     AD7767_ERR_PARAM,       /* ch 越界 */
 } AD7767_Status_t;
@@ -26,6 +103,44 @@ typedef struct {
     uint16_t           sync_pin;
 } AD7767_Device_t;
 
+typedef struct{
+    volatile int32_t acc;   /**/
+    volatile uint16_t cnt;
+    volatile uint16_t trig_cnt;
+    volatile int32_t block;
+    volatile uint8_t block_rdy;
+    volatile uint16_t idx;
+    volatile uint32_t ok;
+    volatile uint32_t err_ready;
+    volatile uint32_t late;
+    volatile uint32_t err_timeout;
+    volatile uint32_t blk_drop;
+    volatile uint32_t trig_total;
+    volatile uint32_t skip;         /* CH1 专用: tick 落在 DRDY 高电平(t5)里 -> 本次不读 */
+    volatile uint32_t blk_start_cyc;
+    volatile uint32_t blk_dur_cyc;
+    volatile uint32_t blk_dur_min;
+    volatile uint32_t blk_dur_max;
+
+    /* ---- 坏值抑制 (2026-10-19) ----
+     * 背景: CH1 的读起点靠 TIM6 自由跑, 相位滑动到 DRDY 更新边界时,
+     * 读出的 24bit 是"正确码的 1/2/8 位循环移位"(实测 ±8M LSB 的台阶),
+     * 但读动作本身在窗口内完成 -> late/ready 都抓不到, 直接污染块平均。
+     * 对策: ① 块内剔最大/最小各一个再平均(挡单点坏值);
+     *       ② 块值跨块离群门(挡整块坏值) + err_outlier 计数。 */
+    volatile int32_t  smin;         /* 本块样本最小值 (剔极值用) */
+    volatile int32_t  smax;         /* 本块样本最大值 */
+    volatile int32_t  blk_ref;      /* 当前认定的信号电平 */
+    volatile int32_t  blk_cand;     /* 新电平候选 */
+    volatile uint16_t cand_cnt;     /* 候选连续一致的块数 */
+    volatile uint16_t hold_cnt;     /* 已连续否决的块数 (兜底 force 用) */
+    volatile uint8_t  blk_ref_valid;/* blk_ref 是否已建立 */
+    volatile uint32_t err_outlier;  /* 被离群门否决的块数 (块级, 非样本级) */
+    volatile uint32_t ema_step;     /* 相邻块 |Δ| 的指数均值(只由已接受块更新) */
+    volatile uint16_t ema_cnt;      /* 参与学习的块数, 用于预热判断 */
+
+}AD7767_Ch_t;
+
 void AD7767_InitAll(void);
 void AD7767_PowerDownAll(void);
 void AD7767_Sync(uint8_t ch);
@@ -33,5 +148,28 @@ AD7767_Status_t AD7767_ReadRaw24(uint8_t ch, uint32_t *raw);
 int32_t AD7767_Sign24(uint32_t raw);
 int32_t AD7767_ToMicroVolt(uint32_t raw);
 uint8_t AD7767_DrdyIsLow(uint8_t ch);
+
+void AD7767_DwtInit(void);
+uint32_t AD7767_NowCycles(void);
+AD7767_Status_t AD7767_ReadRaw24Isr(uint8_t ch, uint32_t *raw);
+void AD7767_OnDrdyPin(uint16_t gpio_pin);
+void AD7767_Ch1TickIsr(void);
+/* CH1 的读节拍源 TIM6 (31.25us): 裸寄存器配置, 不依赖 CubeMX 生成代码。
+ * 命令路径要独占 SPI 时用 Stop/Start 成对关开。 */
+void AD7767_Ch1TickStart(void);
+void AD7767_Ch1TickStop(void);
+
+/* 块到达回调: 每路每 1ms 出块时调用一次 (中断上下文, 必须短小)。
+ * 上层(应用)用它把 24bit 数据点搬进自己的帧缓冲, 驱动不直接操作应用内存。 */
+typedef void (*AD7767_BlockSink_t)(uint8_t ch, int32_t point);
+void AD7767_SetBlockSink(AD7767_BlockSink_t sink);   /* 非 ISR 上下文配置一次 */
+
+/* 清零统计计数 (ok/late/ready/timeout/blk_drop/trig_total/skip/块时长)。
+ * 不动 acc/cnt/trig_cnt —— 那是正在累加的块, 清了会造出假数据点。 */
+void AD7767_ResetStats(void);
+const volatile AD7767_Ch_t *AD7767_GetCh(uint8_t ch);
+/* 关/开 DRDY 的 EXTI 中断: 命令路径要独占 SPI 时用 (Step 5 起必要,
+ * 否则命令读与 ISR 读会抢同一个窗口 -> 第二次读必得 0x000000)。 */
+void AD7767_DrdyIrqSetEnable(uint8_t enable);
 
 #endif

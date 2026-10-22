@@ -43,6 +43,8 @@ static const uint8_t s_factory_ips[NET_IP_LIST_MAX][4] = {
   {172, 16, 169, 1},
   {172, 16, 70, 1},
   {172, 16, 170, 1},
+  {172, 16, 71, 1},
+  {172, 16, 171, 1},
 };
 
 static const uint8_t s_factory_mask[4] = {255, 255, 255, 0};

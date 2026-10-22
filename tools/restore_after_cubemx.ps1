@@ -32,10 +32,25 @@
 
 [CmdletBinding()]
 param(
-    [string]$ProjectRoot = (Split-Path -Parent $PSScriptRoot)
+    # NOTE: do NOT default this from $PSScriptRoot inside param().
+    # Windows PowerShell 5.1 has not populated $PSScriptRoot yet while param()
+    # defaults are being evaluated, so the default became an empty string and
+    # "powershell -File tools\restore_after_cubemx.ps1" died with:
+    #   Cannot bind argument to parameter 'Path' because it is an empty string.
+    # (The earlier "verified" run used dot-sourcing, which does populate it.)
+    # Resolved in the body below instead.
+    [string]$ProjectRoot = ''
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($ProjectRoot)) {
+    $scriptDir = $PSScriptRoot
+    if ([string]::IsNullOrWhiteSpace($scriptDir)) {
+        $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
+    }
+    $ProjectRoot = Split-Path -Parent $scriptDir
+}
 
 $target = Join-Path $ProjectRoot 'cmake/stm32cubemx/CMakeLists.txt'
 if (-not (Test-Path -LiteralPath $target)) {

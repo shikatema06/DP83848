@@ -19,17 +19,9 @@
 #include "pbuf.h"
 #include "spi.h"
 #include "tim.h"
-#include "ads8354.h"
 #include "net_config.h"
 #include "boot_request.h"
-
-/* SPI CS 控制 (与 ads8354.h 一致, 此处冗余定义以确保 CubeMX 安全) */
-#define SPI1_CS_PORT    GPIOB
-#define SPI1_CS_PIN     GPIO_PIN_6
-#define SPI2_CS_PORT    GPIOD
-#define SPI2_CS_PIN     GPIO_PIN_8
-#define SPI3_CS_PORT    GPIOD
-#define SPI3_CS_PIN     GPIO_PIN_0
+#include "ad7767.h"
 
 #if LWIP_TCP
 
@@ -45,14 +37,38 @@
 #define FRAME_LEN                 8       /* 命令帧固定 8 字节 */
 
 /* 命令码 */
-#define CMD_START_STREAM          0x05    /* 开始发送 SPI 数据 */
-#define CMD_STOP_STREAM           0x06    /* 停止发送 SPI 数据 */
+#define CMD_START_STREAM          0x05    /* 开始发送 738B 数据帧 */
+#define CMD_STOP_STREAM           0x06    /* 停止发送数据帧 */
 #define CMD_READ_VERSION          0x07    /* 读版本号 */
-#define CMD_HEALTH_CHECK          0x08    /* 健康监测 */
+#define CMD_HEALTH_CHECK          0x08    /* 健康监测 (温湿度 + 老 ADC 字段) */
 #define CMD_LIST_IP               0x09    /* 读 IP 列表 */
 #define CMD_SELECT_IP             0x0A    /* 选择列表项并切换本机 IP */
 #define CMD_RESTORE_DEFAULT_IP    0x0B    /* 恢复列表第 0 项为当前 IP */
 #define CMD_ENTER_BOOTLOADER      0x0C    /* 进入 IAP Bootloader */
+#define CMD_W2_STATS              0x1A    /* W2 采集统计 (0x08 已被健康检测占用) */
+
+/* 0x1A 响应帧布局 (共 141 字节, 多字节字段一律大端):
+ *   [0]      0x02
+ *   [1]      0x01
+ *   [2]      0x1A              命令回显
+ *   [3]      序号 (每帧 +1)
+ *   [4..7]   已发送帧数
+ *   [8..11]  丢帧数 (tcp_write 失败)
+ *   [12]     断流标志 0/1
+ *   [13..15] 保留 0
+ *   [16..]   3 个通道记录, 每通道 44 字节 = 11 个 uint32:
+ *            trig_total, ok, late, err_ready, err_timeout,
+ *            blk_drop, skip, blk_dur_cyc, blk_dur_min, blk_dur_max, err_outlier
+ *   [148]    校验和 = sum([0..147]) & 0xFF
+ *   [149..152] AD DA DD AA
+ * 请求: 02 01 1A P3 00 00 DD AA, P3=0x01 表示"先清零统计再返回"。
+ *
+ * 版本兼容: 2026-10-19 起每通道由 40B 扩到 44B(新增 err_outlier), 整帧
+ * 141B -> 153B。上位机按帧长区分: 141 = 旧固件(无 err_outlier), 153 = 新固件。 */
+#define W2_STATS_HDR_LEN          16u
+#define W2_STATS_CH_LEN           44u
+#define W2_STATS_BODY_LEN         (W2_STATS_HDR_LEN + W2_STATS_CH_LEN * 3u)  /* 148 */
+#define W2_STATS_FRAME_LEN        (W2_STATS_BODY_LEN + 1u + 4u)              /* 153 */
 
 /* 版本号 — 允许不同 slot 构建用 -D 覆盖以区分 A/B/C */
 #ifndef FW_VERSION_MAJOR
@@ -71,30 +87,45 @@
 #define HEALTH_HUMI_EXP           0X0032
 
 /* -------------------------------------------------------------------------- */
-/*  SPI 数据采集: 硬件定时器 + 帧缓冲区                                         */
+/*  W2 采集管道 -> 738 字节帧 (W3.1)                                           */
 /* -------------------------------------------------------------------------- */
-#define SPI_AVG_CNT              5     /* 5 次采集平均 → 1ms */
-#define SPI_SAMPLE_NUM           80    /* 80 数据点 → 组包 */
-#define SPI_CHAN_NUM             3     /* 3 路 SPI */
+#define SPI_SAMPLE_NUM           80    /* 每帧每通道 80 点 (1 ms/点) */
+#define SPI_CHAN_NUM             3     /* 3 路 AD7767 */
 
 #define PKT_HDR_LEN              7     /* 帧头: 0x02 0x01 0x25 0x31 0x32 0x33 0x34 */
-#define PKT_DATA_LEN             (SPI_SAMPLE_NUM * SPI_CHAN_NUM * 2)  /* 480 字节 */
-#define PKT_FRAME_LEN            (PKT_HDR_LEN + PKT_DATA_LEN + 11)    /* 7+480+2+2+2+1+4 = 498 */
+#define PKT_CH_BYTES             (SPI_SAMPLE_NUM * 3)                /* 每通道 240 B: 24bit 大端 */
+#define PKT_DATA_LEN             (PKT_CH_BYTES * SPI_CHAN_NUM)       /* 720 B */
+#define PKT_FRAME_LEN            (PKT_HDR_LEN + PKT_DATA_LEN + 11)   /* 7+720+2+2+2+1+4 = 738 */
+#define PKT_TAIL_OFS             (PKT_HDR_LEN + PKT_DATA_LEN)        /* 帧尾起点 727 */
+#define PKT_CRC_OFS              (PKT_TAIL_OFS + 6)                  /* CRC 偏移 733 */
 
-/* 流式发送: 双缓冲，避免 packet_ready 后 ISR 覆盖待发送帧 */
+/* 断流判据: 任一路连续 100 ms 没有新点 -> stream_stalled, 不发半帧 */
+#define W2_STALL_CYC             (AD7767_CYC_PER_US * 100000u)
+
+/* 每通道 FIFO 深度 = 4 帧 (320 ms)。为什么需要它(而不是"帧内 idx 满 80 就等主循环"):
+ * 主循环从"三路都满"到真正来取会晚几毫秒, 若此时新点直接丢弃, 每帧就要多等这几毫秒
+ * -> 实测帧间隔 85ms、帧率 11.7fps 且丢 6% 的点 (2 帧深度时仍有 ~2.5% 的点丢在
+ *    TCP 发送缓冲背压期间)。4 帧深度可吸收windows 端延迟 ACK 造成的数百 ms 停顿。 */
+#define CH_FIFO_PTS              320u
+
+/* 单缓冲即可: tcp_write() 带 TCP_WRITE_FLAG_COPY, 拷进 pbuf 后原缓冲立刻可复用 */
+static uint8_t           stream_frame[PKT_FRAME_LEN];
 static volatile uint8_t  stream_enabled;
-static volatile uint8_t  stream_packet_ready;
-static volatile uint8_t  stream_wr_buf;         /* ISR 当前写入 0/1 */
-static volatile uint8_t  stream_rd_buf;         /* 待发送缓冲 0/1 */
-static uint8_t           stream_frame[2][PKT_FRAME_LEN];
 static volatile uint32_t stream_drop_cnt;      /* 累计丢帧数 */
 static volatile uint32_t stream_drop_consec;   /* 连续丢帧数 */
-static volatile uint8_t  stream_stalled;       /* 断流标志：consec 越限后置 1 */
+static volatile uint8_t  stream_stalled;       /* 断流标志 */
+static volatile uint32_t w2_frame_cnt;         /* 累计成功发送的帧数 (0x1A 上报) */
 
+/* 每通道点队列: ISR 推入 3 字节样本, 主循环取走 80 个组帧。
+ * ch_wr/ch_rd 是单调递增的计数, 用 (wr - rd) 的 uint16 无符号差表示"在queue里的点数",
+ * 这样满/空不会混淆。 */
+static uint8_t           ch_fifo[SPI_CHAN_NUM][CH_FIFO_PTS][3];
+static volatile uint16_t ch_wr[SPI_CHAN_NUM];
+static volatile uint16_t ch_rd[SPI_CHAN_NUM];
+static volatile uint32_t w2_point_cnt;         /* 累计写入点数, 仅用于断流探测 */
+static uint32_t          w2_last_cnt;
+static uint32_t          w2_last_cyc;
 
-static int32_t  spi_acc[SPI_CHAN_NUM];          /* 累加器 (5 次求和) */
-static uint8_t  spi_avg_cnt;                    /* 0..4 */
-static uint16_t spi_sample_idx;                 /* 0..79 (数据点序号) */
 static uint16_t spi_pkg_index;                  /* 包序号 (递增) */
 static uint8_t  health_check_index;             /* 健康监测序号 (递增) */ 
 
@@ -149,11 +180,11 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
 /* 文本命令处理 */
 static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t len);
 
-/* SPI 数据采集 */
-static uint16_t spi_read_adc(SPI_HandleTypeDef *hspi, GPIO_TypeDef *cs_port, uint16_t cs_pin);
+/* 帧校验 / 序列化工具 */
 static uint8_t  iap_data_check(uint8_t *data, uint16_t len);
-/* SPI 采样中断逻辑现在放在 main.c 的 HAL_TIM_PeriodElapsedCallback (TIM7 分支) */
-void            tcp_echoserver_tim7_isr(void);
+static void     put_be32(uint8_t *p, uint32_t v);
+/* W2 数据点入口: 由驱动在"1ms 块出块"时回调 (中断上下文) */
+static void     w2_block_sink(uint8_t ch, int32_t point);
 
 
 /* ========================================================================== */
@@ -201,6 +232,26 @@ static char tcp_echoserver_active_slot(void)
   return (BOOT_SLOT_DECODE(w) == 1U) ? 'B' : 'A';  /* 槽 id: 0=A, 1=B */
 }
 
+/* ---- W2 采集管道(EXTI15_10 + TIM6)的总开关 ----------------------------------
+ * 命令路径(adc / 旧 0x05 流)要用同一组 SPI+CS, 必须先暂停 W2 管道, 否则同一次
+ * DRDY 窗口会被读两遍 —— AD7767 一个窗口只能读一次, 第二次返回 0x000000。
+ * 关中断再操作: 否则可能正好切在 ISR 中途, 关 NVIC 停不住已经在跑的 ISR。 */
+static void w2_pipeline_pause(void)
+{
+  __disable_irq();
+  AD7767_DrdyIrqSetEnable(0U);      /* CH2/CH3 的 EXTI */
+  AD7767_Ch1TickStop();             /* CH1 的 TIM6 节拍 */
+  __enable_irq();
+}
+
+static void w2_pipeline_resume(void)
+{
+  __disable_irq();
+  AD7767_Ch1TickStart();
+  AD7767_DrdyIrqSetEnable(1U);
+  __enable_irq();
+}
+
 static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_echoserver_struct *es,
                                                      const uint8_t *frame)
 {
@@ -209,37 +260,38 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
 
   switch (cmd)
   {
-  case CMD_START_STREAM:   /* 0x05 — 开始发送 SPI 数据 */
+  case CMD_START_STREAM:   /* 0x05 — 开始发送 738B 数据帧 */
+    /* 命令语义/ACK 与上位机约定不变; 变化只在载荷: 数据源换成 W2 管道,
+     * 帧长 498 -> 738 (W3.1)。这里不需要暂停任何采集 —— W2 管道本身就是生产者。 */
     es->streaming = 1;
     tcp_echoserver_stream_es = es;
 
-    /* 初始化采集状态 */
-    stream_enabled = 0;  /* 先关, 等 TIM7 启动后再开 */
-    spi_sample_idx = 0;
-    spi_avg_cnt = 0;
-    stream_packet_ready = 0;
-    spi_acc[0] = 0;
-    spi_acc[1] = 0;
-    spi_acc[2] = 0;
-    spi_pkg_index = 0;
+    /* 清空三路点队列与包序号: 必须关中断, 否则 ISR 可能正往里写 */
+    __disable_irq();
+    ch_wr[0] = 0U; ch_rd[0] = 0U;
+    ch_wr[1] = 0U; ch_rd[1] = 0U;
+    ch_wr[2] = 0U; ch_rd[2] = 0U;
+    __enable_irq();
 
-    /* 预填充双缓冲帧头 */
-    for (uint8_t b = 0; b < 2U; b++)
-    {
-      stream_frame[b][0] = 0x02;
-      stream_frame[b][1] = 0x01;
-      stream_frame[b][2] = 0x25;
-      stream_frame[b][3] = 0x31;
-      stream_frame[b][4] = 0x32;
-      stream_frame[b][5] = 0x33;
-      stream_frame[b][6] = 0x34;
-    }
-    stream_wr_buf = 0U;
-    stream_rd_buf = 0U;
+    w2_point_cnt = 0U;
+    w2_last_cnt = 0U;
+    w2_last_cyc = AD7767_NowCycles();
+    spi_pkg_index = 0U;
+    stream_drop_cnt = 0U;
+    stream_drop_consec = 0U;
+    stream_stalled = 0U;
+    w2_frame_cnt = 0U;
 
-    /* 启动 200μs 硬件定时器 */
+    /* 帧头是常量, 只填一次 */
+    stream_frame[0] = 0x02;
+    stream_frame[1] = 0x01;
+    stream_frame[2] = 0x25;
+    stream_frame[3] = 0x31;
+    stream_frame[4] = 0x32;
+    stream_frame[5] = 0x33;
+    stream_frame[6] = 0x34;
+
     stream_enabled = 1;
-    HAL_TIM_Base_Start_IT(&htim7);
 
     /* 回复 ACK */
     tx_pbuf = pbuf_alloc(PBUF_TRANSPORT, FRAME_LEN, PBUF_RAM);
@@ -255,11 +307,11 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
     payload[7] = FRAME_EOF2;
     return tx_pbuf;
 
-  case CMD_STOP_STREAM:    /* 0x06 — 停止发送 SPI 数据 */
+  case CMD_STOP_STREAM:    /* 0x06 — 停止发送数据帧 */
     es->streaming = 0;
     stream_enabled = 0;
     tcp_echoserver_stream_es = NULL;
-    HAL_TIM_Base_Stop_IT(&htim7);
+    /* 不停止 W2 管道: 采集本身还要继续 (trig/adc 都用它), 只是不再组帧发送 */
 
     /* 回复 ACK */
     tx_pbuf = pbuf_alloc(PBUF_TRANSPORT, FRAME_LEN, PBUF_RAM);
@@ -278,14 +330,16 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
   case CMD_READ_VERSION:   /* 0x07 — 读版本号 */
     {
       int resp_len;
-      char resp[96];
+      char resp[192];      /* 加了 Output 位宽行, 96 不够用了 */
       char ip_str[20];
       net_config_format_active_ip(ip_str, sizeof(ip_str));
       resp_len = snprintf(resp, sizeof(resp),
-        "Version %d.%d.%d, STM32F407 + DP83848 + ADS8354\r\n"
+        "Version %d.%d.%d, STM32F407 + DP83848 + AD7767\r\n"
+        "Output: %dbit (24bit >> %d)\r\n"
         "Active IP: %s (idx %u)\r\n"
         "Active slot: %c\r\n",
         FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH,
+        AD7767_STREAM_BITS, AD7767_STREAM_SHIFT,
         ip_str, (unsigned)net_config_get_active_index(),
         tcp_echoserver_active_slot());
 
@@ -316,19 +370,24 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
       resp[10]= (uint8_t)(HEALTH_HUMI_EXP>>8);
       resp[11]= (uint8_t)(HEALTH_HUMI_EXP&0xFF);
 
-      uint16_t adc1 = spi_read_adc(&hspi1, SPI1_CS_PORT, SPI1_CS_PIN);
-      uint16_t adc2 = spi_read_adc(&hspi2, SPI2_CS_PORT, SPI2_CS_PIN);
-      uint16_t adc3 = spi_read_adc(&hspi3, SPI3_CS_PORT, SPI3_CS_PIN);
+      /* [12..20] 三路 "当前值": 直接取 W2 管道最新 1 ms 块(24bit 平均)的高 16 位。
+       * 老实现是 ADS8354 的 16bit 单次读(rx[2]<<8|rx[3] 对 AD7767 是无效字节),
+       * W3.3 已清掉; 现在这里不碰 SPI, 也就不需要暂停采集管道。
+       * 注意: 要完整 24bit 与错误计数请用 0x1A。
+       * 19bit 模式下同样先缩到输出刻度再取高 16 位, 保证和流出去的码值同源。 */
+      {
+        uint8_t c;
+        for (c = 0U; c < 3U; c++)
+        {
+          const volatile AD7767_Ch_t *p = AD7767_GetCh(c);
+          int32_t  ov = (p != NULL) ? AD7767_ApplyStreamBits((int32_t)p->block) : 0;
+          uint16_t v  = (uint16_t)((uint32_t)ov >> 8);
 
-      resp[12]= 0x00;
-      resp[13]= (uint8_t)(adc1>>8); 
-      resp[14]= (uint8_t)(adc1&0xFF);
-      resp[15]= 0x00;
-      resp[16]= (uint8_t)(adc2>>8); 
-      resp[17]= (uint8_t)(adc2&0xFF);
-      resp[18]= 0x00;
-      resp[19]= (uint8_t)(adc3>>8); 
-      resp[20]= (uint8_t)(adc3&0xFF);
+          resp[(uint8_t)(12U + c * 3U)]      = 0x00;
+          resp[(uint8_t)(13U + c * 3U)]      = (uint8_t)(v >> 8);
+          resp[(uint8_t)(14U + c * 3U)]      = (uint8_t)(v & 0xFF);
+        }
+      }
 
       resp[21]= iap_data_check(resp, 21);
       
@@ -486,6 +545,77 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
       return tx_pbuf;
     }
 
+  case CMD_W2_STATS:       /* 0x1A — W2 采集统计 (Step 8; 0x08 留给健康检测) */
+    {
+      uint8_t  resp[W2_STATS_FRAME_LEN];
+      uint8_t  c;
+      uint16_t o;
+      static uint8_t stats_seq = 0U;
+
+      /* P3=0x01: 先清零统计再返回(便于"复位后重新计数"的验证流程) */
+      if ((frame != NULL) && (frame[3] == 0x01U))
+      {
+        AD7767_ResetStats();
+        w2_frame_cnt    = 0U;
+        stream_drop_cnt = 0U;
+      }
+
+      resp[0]  = FRAME_SOF;
+      resp[1]  = 0x01;
+      resp[2]  = CMD_W2_STATS;
+      resp[3]  = stats_seq++;
+      put_be32(&resp[4],  w2_frame_cnt);
+      put_be32(&resp[8],  stream_drop_cnt);
+      resp[12] = stream_stalled;
+      resp[13] = 0U;
+      resp[14] = 0U;
+      resp[15] = 0U;
+
+      o = W2_STATS_HDR_LEN;
+      for (c = 0; c < SPI_CHAN_NUM; c++)
+      {
+        const volatile AD7767_Ch_t *p = AD7767_GetCh(c);
+
+        if (p == NULL)
+        {
+          uint8_t k;
+          for (k = 0U; k < W2_STATS_CH_LEN; k++)
+          {
+            resp[(uint16_t)(o + k)] = 0U;
+          }
+        }
+        else
+        {
+          /* 同一通道的 10 个字段分别读取: 它们不是同一瞬间的快照, 但都是
+           * 单调计数, 差值口径足够 (要严格一致请先停流再读)。 */
+          put_be32(&resp[(uint16_t)(o +  0U)], p->trig_total);
+          put_be32(&resp[(uint16_t)(o +  4U)], p->ok);
+          put_be32(&resp[(uint16_t)(o +  8U)], p->late);
+          put_be32(&resp[(uint16_t)(o + 12U)], p->err_ready);
+          put_be32(&resp[(uint16_t)(o + 16U)], p->err_timeout);
+          put_be32(&resp[(uint16_t)(o + 20U)], p->blk_drop);
+          put_be32(&resp[(uint16_t)(o + 24U)], p->skip);
+          put_be32(&resp[(uint16_t)(o + 28U)], p->blk_dur_cyc);
+          put_be32(&resp[(uint16_t)(o + 32U)], p->blk_dur_min);
+          put_be32(&resp[(uint16_t)(o + 36U)], p->blk_dur_max);
+          /* 2026-10-19 新增: 被"跨块离群门"否决的块数(坏值抑制生效的直接证据) */
+          put_be32(&resp[(uint16_t)(o + 40U)], p->err_outlier);
+        }
+        o = (uint16_t)(o + W2_STATS_CH_LEN);
+      }
+
+      resp[W2_STATS_BODY_LEN]        = iap_data_check(resp, W2_STATS_BODY_LEN);
+      resp[W2_STATS_BODY_LEN + 1U]   = 0xAD;
+      resp[W2_STATS_BODY_LEN + 2U]   = 0xDA;
+      resp[W2_STATS_BODY_LEN + 3U]   = 0xDD;
+      resp[W2_STATS_BODY_LEN + 4U]   = 0xAA;
+
+      tx_pbuf = pbuf_alloc(PBUF_TRANSPORT, W2_STATS_FRAME_LEN, PBUF_RAM);
+      if (tx_pbuf == NULL) return NULL;
+      memcpy(tx_pbuf->payload, resp, W2_STATS_FRAME_LEN);
+      return tx_pbuf;
+    }
+
   default:
     return NULL;
   }
@@ -496,10 +626,34 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
 /*  文本命令处理                                                              */
 /* ========================================================================== */
 
+/* 大端写 32 位: 0x1A 统计帧统一用大端, 与 738B 帧里的 24bit 保持一致 */
+static void put_be32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)(v);
+}
+
+/* snprintf 返回值是"本应写入的长度", 截断时会大于剩余空间。
+ * 直接拿它做下一次的偏移会越过 response[] 尾部 (size_t 相减还会下溢成天文数字),
+ * 所以每写完一段都夹紧一次。 */
+static int clamp_len(int n, int cap)
+{
+  if (n < 0)
+    return 0;
+  if (n >= cap)
+    return cap - 1;
+  return n;
+}
+
 static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t len)
 {
   char cmd[32];
-  char response[320];
+  /* 768: help 的输出已到 ~602 字节 (命令列表还会继续长), 512 会触发
+   * -Wformat-truncation, 且 memcpy 会按"本应写入长度"越界读 response[]。
+   * 栈上多 256 字节: _estack 在 RAM 顶端, 余量充足 (_Min_Stack_Size 只是下限校验)。 */
+  char response[768];
   int resp_len;
   uint16_t i, j;
 
@@ -530,10 +684,15 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
       "  ver      - Firmware version\r\n"
       "  uptime   - System uptime\r\n"
       "  drop     - Drop statistics\r\n"
+      "  adc      - Read 3x AD7767, 8 samples/ch, raw 24-bit\r\n"
+      "  trig     - DRDY edge rate (W2 Step4: expect 32k/s on CH2/CH3)\r\n"
+      "  dwt      - DWT cycle counter self-test (W2 debug)\r\n"
       "  help/?   - This help\r\n"
       "  <other>  - Echo back\r\n"
-      "Binary frames (8 bytes): 0x02 0x01 <CMD> ... 0xDD 0xAA\r\n"
-      "  0x08 list IP | 0x0A select IP | 0x0B restore default (idx0)\r\n");
+      "Binary frames (8 bytes): 0x02 0x01 <CMD> P3 00 00 0xDD 0xAA\r\n"
+      "  0x05 start stream (738B) | 0x06 stop | 0x07 version\r\n"
+      "  0x08 health | 0x09 list IP | 0x0A select IP | 0x0B default IP\r\n"
+      "  0x1A W2 stats (P3=01 -> reset counters first)\r\n");
   }
   else if (strcmp(cmd, "hello") == 0)
   {
@@ -559,9 +718,11 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
   {
     resp_len = snprintf(response, sizeof(response),
       "TCP Echo Server v%d.%d.%d\r\n"
-      "STM32F407 + DP83848 + LwIP\r\n"
+      "STM32F407 + DP83848 + LwIP + AD7767x3, stream 738B\r\n"
+      "Output: %dbit (24bit >> %d)\r\n"
       "Active slot: %c\r\n",
       FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH,
+      AD7767_STREAM_BITS, AD7767_STREAM_SHIFT,
       tcp_echoserver_active_slot());
   }
   else if (strcmp(cmd, "uptime") == 0)
@@ -582,10 +743,294 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
       (unsigned long)stream_drop_consec,
       (unsigned)stream_stalled);
   }
+  else if (strcmp(cmd, "adc") == 0)
+  {
+    /* 三片 AD7767 直读 (W1.2~W1.6 调试通道) + Step 3 驱动对拍。
+     * 首次执行先做 SYNC/PD 复位 + 等滤波器建立; 之后每通道取 8 个新数据点。
+     * 对拍方式: 每次都"等一个新鲜窗口"再读; 第 0/2/4/6 次用 HAL 版,
+     * 第 1/3/5/7 次用直驱版, 两侧各自统计 last/min/max/pkpk。
+     * 输入稳定时, 两侧应当同量级、同范围 (这是"直驱位序/时序正确"的判据)。
+     * ⚠️ 2026-10-16 实测结论: AD7767 在一个 DRDY 窗口内**只能读一次**,
+     *    第二次读返回 0x000000 (移位寄存器已读空) —— 所以"同窗口双读对拍"
+     *    这个验证方法是无效的 (代码没错, 是方法错了)。
+     * 注意: 本命令在主循环/lwIP 上下文执行, AD7767_Sync() 内的 HAL_Delay
+     * 只在此路径出现, 不会进入任何 ISR。 */
+    static uint8_t adc_synced = 0U;
+    /* [ch][0] = HAL 版, [ch][1] = 直驱版 */
+    uint32_t last[3][2]   = { { 0U, 0U }, { 0U, 0U }, { 0U, 0U } };
+    int32_t  vmin[3][2];
+    int32_t  vmax[3][2];
+    uint8_t  ok_cnt[3][2] = { { 0U, 0U }, { 0U, 0U }, { 0U, 0U } };
+    uint8_t  cnt_ready[3] = { 0U, 0U, 0U };   /* 进函数时已不在窗口 */
+    uint8_t  cnt_late[3]  = { 0U, 0U, 0U };   /* 读途中跨出窗口 */
+    uint8_t  cnt_to[3]    = { 0U, 0U, 0U };   /* SPI 超时 */
+    uint8_t  cnt_miss[3]  = { 0U, 0U, 0U };   /* 等窗口超时(DRDY 电平卡住) */
+    uint8_t  c, n, m;
+
+    /* 本命令要自己独占同一组 SPI/CS: 先暂停 W2 采集管道 (EXTI + TIM6),
+     * 否则同一次转换会被 ISR 与本命令各读一遍, 而第二次读必得 0x000000。 */
+    w2_pipeline_pause();
+
+    if (adc_synced == 0U)
+    {
+      AD7767_InitAll();          /* 约 3 x (1ms + 4ms) = 15ms */
+      adc_synced = 1U;
+    }
+
+    for (c = 0; c < 3U; c++)
+    {
+      for (m = 0; m < 2U; m++)
+      {
+        vmin[c][m] =  0x7FFFFFFF;
+        vmax[c][m] = -0x7FFFFFFF;
+      }
+    }
+
+    for (n = 0; n < 8U; n++)
+    {
+      for (c = 0; c < 3U; c++)
+      {
+        uint32_t raw   = 0U;
+        uint32_t guard = 0U;
+        AD7767_Status_t st;
+
+        m = (uint8_t)(n & 1U);        /* 偶数次 HAL, 奇数次 直驱 */
+
+        /* 等一个"新鲜"的窗口起点: 先等 DRDY 变高(本周期结束/寄存器更新),
+         * 再等它变低(= 新数据就绪 = 窗口起点)。
+         * 只等"低"不行: 低电平占 98.4%, 会立刻返回, 读的起点落在窗口中部,
+         * 于是"这一读属于哪次转换"不确定, 两侧统计就不可比了。 */
+        while (AD7767_DrdyIsLow(c) == 1U && guard < 100000U) { guard++; }
+        if (guard >= 100000U) { cnt_miss[c]++; continue; }     /* 卡在低电平 */
+        guard = 0U;
+        while (AD7767_DrdyIsLow(c) == 0U && guard < 100000U) { guard++; }
+        if (guard >= 100000U) { cnt_miss[c]++; continue; }     /* 卡在高电平 */
+
+        st = (m == 0U) ? AD7767_ReadRaw24(c, &raw)
+                       : AD7767_ReadRaw24Isr(c, &raw);
+
+        if (st == AD7767_OK)
+        {
+          int32_t s = AD7767_Sign24(raw);
+
+          last[c][m] = raw;
+          if (s < vmin[c][m]) { vmin[c][m] = s; }
+          if (s > vmax[c][m]) { vmax[c][m] = s; }
+          ok_cnt[c][m]++;
+        }
+        else if (st == AD7767_ERR_NOT_READY) { cnt_ready[c]++; }
+        else if (st == AD7767_ERR_LATE)      { cnt_late[c]++;  }
+        else                                 { cnt_to[c]++;    }
+      }
+    }
+
+    /* 命令路径结束, 把 SPI/CS 交还给采集管道 */
+    w2_pipeline_resume();
+
+    for (c = 0; c < 3U; c++)
+    {
+      for (m = 0; m < 2U; m++)
+      {
+        if (ok_cnt[c][m] == 0U)  /* 该方式一个点都没读到: 不显示无意义的极值 */
+        {
+          vmin[c][m] = 0;
+          vmax[c][m] = 0;
+        }
+      }
+    }
+
+    /* 三路全线失败 -> 清掉同步标志, 下条命令自动重做 SYNC/PD 复位。
+     * 否则一旦首次同步时器件尚未就绪, 就会永远卡在"未同步"状态。 */
+    if ((ok_cnt[0][0] + ok_cnt[0][1] + ok_cnt[1][0] + ok_cnt[1][1]
+         + ok_cnt[2][0] + ok_cnt[2][1]) == 0U)
+    {
+      adc_synced = 0U;
+    }
+
+    resp_len = snprintf(response, sizeof(response),
+      "AD7767 24-bit | 8 samples/ch, alternate windows (even=HAL, odd=direct)\r\n"
+      "CH1 HAL ok=%u last=0x%06lX pkpk=%ld | DIR ok=%u last=0x%06lX pkpk=%ld\r\n"
+      "CH2 HAL ok=%u last=0x%06lX pkpk=%ld | DIR ok=%u last=0x%06lX pkpk=%ld\r\n"
+      "CH3 HAL ok=%u last=0x%06lX pkpk=%ld | DIR ok=%u last=0x%06lX pkpk=%ld\r\n"
+      "err late=%u/%u/%u ready=%u/%u/%u to=%u/%u/%u miss=%u/%u/%u\r\n",
+      (unsigned)ok_cnt[0][0], (unsigned long)last[0][0], (long)(vmax[0][0] - vmin[0][0]),
+      (unsigned)ok_cnt[0][1], (unsigned long)last[0][1], (long)(vmax[0][1] - vmin[0][1]),
+      (unsigned)ok_cnt[1][0], (unsigned long)last[1][0], (long)(vmax[1][0] - vmin[1][0]),
+      (unsigned)ok_cnt[1][1], (unsigned long)last[1][1], (long)(vmax[1][1] - vmin[1][1]),
+      (unsigned)ok_cnt[2][0], (unsigned long)last[2][0], (long)(vmax[2][0] - vmin[2][0]),
+      (unsigned)ok_cnt[2][1], (unsigned long)last[2][1], (long)(vmax[2][1] - vmin[2][1]),
+      (unsigned)cnt_late[0], (unsigned)cnt_late[1], (unsigned)cnt_late[2],
+      (unsigned)cnt_ready[0], (unsigned)cnt_ready[1], (unsigned)cnt_ready[2],
+      (unsigned)cnt_to[0], (unsigned)cnt_to[1], (unsigned)cnt_to[2],
+      (unsigned)cnt_miss[0], (unsigned)cnt_miss[1], (unsigned)cnt_miss[2]);
+  }
+  else if (strcmp(cmd, "dwt") == 0)
+  {
+    /* 临时自检命令 (Step 2): 以 HAL_Delay 为基准校验 DWT->CYCCNT 走时。
+     * 本 HAL 版本 HAL_Delay(n) 内部 wait = n + uwTickFreq, 判据是
+     * (uwTick - tickstart) < wait, 所以 HAL_Delay(10) 实际等
+     * (10, 11] ms (起点距上一个 1ms tick 越近, 等得越久)
+     * → 期望 1.680e6 ~ 1.848e6 拍, 且三次测量彼此相差应在 ~168000 拍内。 */
+    uint32_t c0, c1, c2, c3;
+    uint32_t d1, d2, d3;
+
+    c0 = AD7767_NowCycles();  HAL_Delay(10);
+    c1 = AD7767_NowCycles();  HAL_Delay(10);
+    c2 = AD7767_NowCycles();  HAL_Delay(10);
+    c3 = AD7767_NowCycles();
+
+    d1 = c1 - c0;
+    d2 = c2 - c1;
+    d3 = c3 - c2;
+
+    if ((d1 == 0u) && (d2 == 0u) && (d3 == 0u))
+    {
+      resp_len = snprintf(response, sizeof(response),
+        "DWT: CYCCNT 未计数 -> 查 TRCENA / CYCCNTENA / DwtInit() 是否被调用\r\n");
+    }
+    else
+    {
+      resp_len = snprintf(response, sizeof(response),
+        "DWT @168MHz (168000 cyc = 1000us)\r\n"
+        "HAL_Delay(10): %lu / %lu / %lu cyc\r\n"
+        "             = %lu / %lu / %lu us\r\n"
+        "expect 1680000~1848000 cyc (10~11ms)\r\n",
+        (unsigned long)d1, (unsigned long)d2, (unsigned long)d3,
+        (unsigned long)(d1 / AD7767_CYC_PER_US),
+        (unsigned long)(d2 / AD7767_CYC_PER_US),
+        (unsigned long)(d3 / AD7767_CYC_PER_US));
+    }
+  }
+  else if (strcmp(cmd, "trig") == 0)
+  {
+    /* Step 4 验收命令: DRDY 沿计数 + 用 DWT 差值反算秒频率。
+     * 为什么不用 "HAL_Delay(1000) 前后各读一次":
+     *   本函数跑在 lwIP 收包上下文 (tcp_recv 回调链), 阻塞 1s 会拖死
+     *   TCP 状态机 (ACK/窗口更新停摆), 客户端甚至可能超时断开。
+     * 所以用"两枪法": 首次只记基准; 之后每次用差值算速率, 并把本次当新基准,
+     * 于是连续发 'trig' 每两次就能得到一个测量值。 */
+    static uint32_t base_cyc = 0U;
+    static uint32_t base_trig[AD7767_CH_COUNT];
+    static uint8_t  have_base = 0U;
+    uint32_t now_cyc = AD7767_NowCycles();
+    const volatile AD7767_Ch_t *p[AD7767_CH_COUNT];
+    uint32_t cur_trig[AD7767_CH_COUNT];
+    uint32_t rate[AD7767_CH_COUNT];
+    uint8_t  c;
+    int      used;
+
+    for (c = 0; c < AD7767_CH_COUNT; c++)
+    {
+      p[c] = AD7767_GetCh(c);
+      cur_trig[c] = (p[c] != NULL) ? p[c]->trig_total : 0U;
+      rate[c]     = 0U;
+    }
+
+    if (have_base == 0U)
+    {
+      base_cyc = now_cyc;
+      for (c = 0; c < AD7767_CH_COUNT; c++)
+      {
+        base_trig[c] = cur_trig[c];
+      }
+      have_base = 1U;
+      resp_len = snprintf(response, sizeof(response),
+        "trig: baseline taken (cyc=%lu), send 'trig' again after >=0.5s\r\n",
+        (unsigned long)base_cyc);
+    }
+    else
+    {
+      /* 无符号差: CYCCNT 32 位 25.6s 回绕, 直接相减依然正确 */
+      uint32_t dcyc = (uint32_t)(now_cyc - base_cyc);
+
+      /* 门槛取 0.5s (84e6 拍): 再短的话 ±1 个沿就能把结果拉开好几个百分点,
+       * 而 0.5s 已能给到 ±6 次/32000 的分辨率, 够判 ±1% 门禁。 */
+      if (dcyc < (uint32_t)(AD7767_CYC_PER_US * 500000u))
+      {
+        resp_len = snprintf(response, sizeof(response),
+          "trig: only %lu us since baseline, wait >=0.5s (baseline kept)\r\n",
+          (unsigned long)(dcyc / AD7767_CYC_PER_US));
+      }
+      else
+      {
+        for (c = 0; c < AD7767_CH_COUNT; c++)
+        {
+          /* 32 位乘法会溢出: 32000 沿 x 1.68e8 = 5.4e12 -> 必须 64 位中间量 */
+          rate[c] = (uint32_t)(((uint64_t)(cur_trig[c] - base_trig[c])
+                                * ((uint64_t)AD7767_CYC_PER_US * 1000000ULL)) / dcyc);
+          base_trig[c] = cur_trig[c];
+        }
+        base_cyc = now_cyc;
+
+        used = snprintf(response, sizeof(response),
+          "DRDY edges over %lu us\r\n",
+          (unsigned long)(dcyc / AD7767_CYC_PER_US));
+        used = clamp_len(used, (int)sizeof(response));
+
+        /* 逐通道一行 (分两次 snprintf 拼接, 避免一个 20+ 参数的超长格式串)
+         * ok 百分比用"千分比取整"打印, 不用浮点。 */
+        for (c = 0; c < AD7767_CH_COUNT; c++)
+        {
+          uint32_t okpm    = 0U;
+          uint32_t trig_now;
+
+          if (p[c] == NULL)
+          {
+            continue;
+          }
+          /* 先读 ok 再读 trig_total: ISR 里也是先 trig_total++ 再 ok++,
+           * 按这个顺序读能保证 ok <= trig (反过来会看到 ok 比 trig 多几个,
+           * 那是读取间隔里新到的沿, 纯显示问题, 但会让人误以为计数错)。
+           * 分母必须用 trig_now (后读的那个), 不能用函数开头取的快照,
+           * 否则会算出 100.1% 这种"超过 100"的百分比。 */
+          trig_now = p[c]->trig_total;
+          if (trig_now != 0U)
+          {
+            okpm = (uint32_t)(((uint64_t)p[c]->ok * 1000ULL) / trig_now);
+          }
+
+          used += snprintf(response + used, sizeof(response) - (size_t)used,
+            "CH%u trig=%lu rate=%lu/s ok=%lu(%lu.%lu%%) blk=%ld\r\n"
+            "     dur=%lu min=%lu max=%lu drop=%lu skip=%lu\r\n",
+            (unsigned)(c + 1U),
+            (unsigned long)trig_now, (unsigned long)rate[c],
+            (unsigned long)p[c]->ok,
+            (unsigned long)(okpm / 10U), (unsigned long)(okpm % 10U),
+            (long)p[c]->block,
+            (unsigned long)p[c]->blk_dur_cyc,
+            (unsigned long)p[c]->blk_dur_min,
+            (unsigned long)p[c]->blk_dur_max,
+            (unsigned long)p[c]->blk_drop,
+            (unsigned long)p[c]->skip);
+          used = clamp_len(used, (int)sizeof(response));
+        }
+
+        {
+          int n = snprintf(response + used, sizeof(response) - (size_t)used,
+            "late=%lu/%lu/%lu ready=%lu/%lu/%lu to=%lu/%lu/%lu\r\n"
+            "expect dur=168000cyc(1ms); CH1 skip~1.6%% late~7%%\r\n",
+            (unsigned long)p[0]->late, (unsigned long)p[1]->late, (unsigned long)p[2]->late,
+            (unsigned long)p[0]->err_ready, (unsigned long)p[1]->err_ready, (unsigned long)p[2]->err_ready,
+            (unsigned long)p[0]->err_timeout, (unsigned long)p[1]->err_timeout, (unsigned long)p[2]->err_timeout);
+
+          used += clamp_len(n, (int)(sizeof(response) - (size_t)used));
+        }
+
+        resp_len = used;
+      }
+    }
+  }
   else
   {
     return NULL;  /* 不匹配 → echo 原数据 */
   }
+
+  /* snprintf 的返回值是"本应写入的长度"(不含 '\0'), 可能大于缓冲区实际容量。
+   * 必须先夹紧, 否则下面的 memcpy 会越过 response[] 尾部读栈上数据。 */
+  if (resp_len < 0)
+    resp_len = 0;
+  if (resp_len > (int)sizeof(response) - 1)
+    resp_len = (int)sizeof(response) - 1;
 
   {
     struct pbuf *tx_pbuf = pbuf_alloc(PBUF_TRANSPORT, resp_len, PBUF_RAM);
@@ -634,33 +1079,15 @@ static struct pbuf *tcp_echoserver_process_command(struct pbuf *rx_pbuf, struct 
 
 
 /* ========================================================================== */
-/*  SPI 数据采集函数                                                           */
+/*  帧校验工具                                                                 */
 /* ========================================================================== */
 
 /**
-  * @brief  从单个 SPI 通道读取 16-bit ADC 数据 (与 Ads8354ReadConvers 等价)
-  * @param  hspi:    SPI 句柄
-  * @param  cs_port: CS 引脚端口
-  * @param  cs_pin:  CS 引脚编号
-  * @retval 16-bit ADC 值 (rxBuf[2]<<8 | rxBuf[3])
-  */
-static uint16_t spi_read_adc(SPI_HandleTypeDef *hspi, GPIO_TypeDef *cs_port, uint16_t cs_pin)
-{
-  uint8_t txBuf[6] = {0};
-  uint8_t rxBuf[6] = {0};
-
-  HAL_GPIO_WritePin(cs_port, cs_pin, GPIO_PIN_RESET);
-  HAL_SPI_TransmitReceive(hspi, txBuf, rxBuf, 6, 10);
-  HAL_GPIO_WritePin(cs_port, cs_pin, GPIO_PIN_SET);
-
-  return ((uint16_t)rxBuf[2] << 8) | rxBuf[3];
-}
-
-/**
-  * @brief  简单求和校验 (与 ads8354.c IAP_DataCheck 一致)
+  * @brief  简单求和校验 (8 位累加和)
   * @param  data: 数据指针
   * @param  len:  数据长度
   * @retval 低 8 位校验和
+  * @note   算法沿用老协议的 IAP_DataCheck, 上位机不要改, 否则与历史记录不兼容
   */
 static uint8_t iap_data_check(uint8_t *data, uint16_t len)
 {
@@ -674,63 +1101,44 @@ static uint8_t iap_data_check(uint8_t *data, uint16_t len)
 }
 
 /**
-  * @brief  TIM7 周期到回调 (由 CubeMX 生成的 TIM7_IRQHandler → HAL_TIM_IRQHandler →
-  *         main.c HAL_TIM_PeriodElapsedCallback 检测到 TIM7 后转调本函数)
-  * @note   每 200μs 触发: 读 3 路 SPI → 5 次平均 → 1ms 一个数据点 → 80 点后置 packet_ready
+  * @brief  W2 数据点入口: 驱动每出一个 1ms 块就调一次 (中断上下文!)
+  * @param  ch    0..2
+  * @param  point 该块的平均码值 (已符号扩展的 24bit, 范围 ±2^23)
+  * @note   只做"写 3 字节 + 下标自增"两件事:
+  *         帧头/帧尾/CRC 全部留给主循环, 所以永远不会发出半新半旧的帧。
+  *         缓冲区满了(idx 到 80)就丢掉多余的点 —— 丢点比让 ISR 覆盖旧帧安全,
+  *         而且主循环 80ms 内一定会来清 idx。
   */
-void tcp_echoserver_tim7_isr(void)
+static void w2_block_sink(uint8_t ch, int32_t point)
 {
-  if (!stream_enabled)
+  uint32_t u;
+  uint16_t w;
+  uint8_t *slot;
+
+  if ((stream_enabled == 0U) || (ch >= SPI_CHAN_NUM))
     return;
 
-  /* 读 3 路 SPI ADC */
-  uint16_t r0 = spi_read_adc(&hspi1, SPI1_CS_PORT, SPI1_CS_PIN);
-  uint16_t r1 = spi_read_adc(&hspi2, SPI2_CS_PORT, SPI2_CS_PIN);
-  uint16_t r2 = spi_read_adc(&hspi3, SPI3_CS_PORT, SPI3_CS_PIN);
+  w = ch_wr[ch];
+  if ((uint16_t)(w - ch_rd[ch]) >= CH_FIFO_PTS)
+    return;                       /* 队列满(主循环太久没取): 丢点, 但不覆盖未发数据 */
 
-  spi_acc[0] += (int32_t)r0;
-  spi_acc[1] += (int32_t)r1;
-  spi_acc[2] += (int32_t)r2;
-  spi_avg_cnt++;
+  /* 输出位宽: 19bit 模式把 24bit 块值右移 5 位 (旧系统兼容刻度)。
+   * 这是整条采样链路的唯一出口 —— 所有点都必须经过这里, 所以改一处就全局生效,
+   * 不会漏掉某条支路。放在"写 3 字节"之前, 后面的打包逻辑一行都不用动:
+   * 移位后的值仍按 int24 大端写 3 字节, 高 5 位是符号扩展, 上位机解析
+   * 逻辑完全不变, CSV 里存的就是 19bit 整数。 */
+  point = AD7767_ApplyStreamBits(point);
 
-  if (spi_avg_cnt >= SPI_AVG_CNT)
-  {
-    uint8_t *wr = stream_frame[stream_wr_buf];
+  /* 24bit 大端: int32 的补码低 3 字节即为该值, 直接取位即可 (不需再转无符号运算) */
+  u    = (uint32_t)point;
+  slot = ch_fifo[ch][(uint16_t)(w % CH_FIFO_PTS)];
 
-    /* SPI1 块: 前 160 字节 (0..159) */
-    wr[PKT_HDR_LEN + spi_sample_idx * 2 + 0] = (uint8_t)((spi_acc[0] / SPI_AVG_CNT) >> 8);
-    wr[PKT_HDR_LEN + spi_sample_idx * 2 + 1] = (uint8_t)((spi_acc[0] / SPI_AVG_CNT) & 0xFF);
-    /* SPI2 块: 中间 160 字节 (160..319) */
-    wr[PKT_HDR_LEN + 160 + spi_sample_idx * 2 + 0] = (uint8_t)((spi_acc[1] / SPI_AVG_CNT) >> 8);
-    wr[PKT_HDR_LEN + 160 + spi_sample_idx * 2 + 1] = (uint8_t)((spi_acc[1] / SPI_AVG_CNT) & 0xFF);
-    /* SPI3 块: 最后 160 字节 (320..479) */
-    wr[PKT_HDR_LEN + 320 + spi_sample_idx * 2 + 0] = (uint8_t)((spi_acc[2] / SPI_AVG_CNT) >> 8);
-    wr[PKT_HDR_LEN + 320 + spi_sample_idx * 2 + 1] = (uint8_t)((spi_acc[2] / SPI_AVG_CNT) & 0xFF);
+  slot[0] = (uint8_t)(u >> 16);
+  slot[1] = (uint8_t)(u >> 8);
+  slot[2] = (uint8_t)(u);
 
-    spi_acc[0] = 0;
-    spi_acc[1] = 0;
-    spi_acc[2] = 0;
-    spi_avg_cnt = 0;
-    spi_sample_idx++;
-
-    if (spi_sample_idx >= SPI_SAMPLE_NUM)
-    {
-      spi_sample_idx = 0;
-      if (stream_packet_ready == 0U)
-      {
-        stream_rd_buf = stream_wr_buf;
-        stream_packet_ready = 1U;
-        stream_wr_buf ^= 1U;
-      }
-      else
-      {
-        stream_drop_cnt++;
-        stream_drop_consec++;
-      }
-      /* 上一帧尚未发出则丢弃本帧，避免覆盖 rd 缓冲 */
-    }
-    
-  }
+  ch_wr[ch] = (uint16_t)(w + 1U);
+  w2_point_cnt++;
 }
 
 
@@ -739,45 +1147,77 @@ void tcp_echoserver_tim7_isr(void)
 /* ========================================================================== */
 
 /**
-  * @brief  主循环调用: 检查 packet_ready → 组帧 + TCP 发送
+  * @brief  主循环调用: 三路都满 80 点 → 填帧尾 + 发送 + 清下标
+  * @note   帧头/帧尾/CRC 只在这里填, ISR 只写数据区 -> 不会发出半帧。
   */
 void tcp_echoserver_spi_stream_poll(void)
 {
   struct tcp_echoserver_struct *es;
   uint8_t *tx;
   uint16_t tail;
+  uint32_t now;
   err_t err;
+  uint8_t c;
+  uint8_t all_full = 1U;
 
-  if (!stream_packet_ready)
+  if (stream_enabled == 0U)
     return;
 
-  if (stream_drop_consec >= 25U)
-    stream_stalled = 1U;
-
-  if (!stream_enabled)
+  /* ---- 断流保护: 任一路 100 ms 没新点 -> 告警, 且不发半帧 ---- */
+  now = AD7767_NowCycles();
+  if (w2_point_cnt != w2_last_cnt)
   {
-    stream_packet_ready = 0;
-    return;
+    w2_last_cnt = w2_point_cnt;
+    w2_last_cyc = now;
+    stream_stalled = 0U;
+    stream_drop_consec = 0U;
   }
+  else if ((uint32_t)(now - w2_last_cyc) > W2_STALL_CYC)
+  {
+    stream_stalled = 1U;
+  }
+
+  /* ---- 三路都攒够 80 点才组帧 (口径: 三路各自 80 点) ---- */
+  for (c = 0; c < SPI_CHAN_NUM; c++)
+  {
+    if ((uint16_t)(ch_wr[c] - ch_rd[c]) < SPI_SAMPLE_NUM)
+    {
+      all_full = 0U;
+      break;
+    }
+  }
+  if (all_full == 0U)
+    return;
 
   es = tcp_echoserver_stream_es;
   if (es == NULL || es->pcb == NULL)
     return;
 
-  /* 发送队列不足时保留 ready，下轮主循环重试（不丢帧） */
+  /* 发送队列不够就等下一轮主循环。队列有 2 帧深度, 这几毫秒不会丢点。 */
   if (tcp_sndbuf(es->pcb) < PKT_FRAME_LEN)
     return;
 
-  tx = stream_frame[stream_rd_buf];
-  tail = PKT_HDR_LEN + PKT_DATA_LEN;
+  tx   = stream_frame;
+  tail = PKT_TAIL_OFS;
 
-  tx[0] = 0x02;
-  tx[1] = 0x01;
-  tx[2] = 0x25;
-  tx[3] = 0x31;
-  tx[4] = 0x32;
-  tx[5] = 0x33;
-  tx[6] = 0x34;
+  /* ---- 从三路队列里各取 80 点, 按 24bit 大端铺进数据区 ---- */
+  for (c = 0; c < SPI_CHAN_NUM; c++)
+  {
+    uint16_t r = ch_rd[c];
+    uint16_t i;
+
+    for (i = 0; i < SPI_SAMPLE_NUM; i++)
+    {
+      const uint8_t *s = ch_fifo[c][(uint16_t)((r + i) % CH_FIFO_PTS)];
+      uint16_t o = (uint16_t)(PKT_HDR_LEN + (uint16_t)c * PKT_CH_BYTES + i * 3U);
+
+      tx[o + 0U] = s[0];
+      tx[o + 1U] = s[1];
+      tx[o + 2U] = s[2];
+    }
+  }
+
+  /* 帧头是常量, 0x05 时已填过; 这里保持 tail 之外的字节不动 */
 
   tx[tail + 0] = 0;
   tx[tail + 1] = 0;
@@ -787,7 +1227,7 @@ void tcp_echoserver_spi_stream_poll(void)
   tx[tail + 5] = (uint8_t)(spi_pkg_index & 0xFF);
   spi_pkg_index++;
 
-  tx[tail + 6] = iap_data_check(tx, tail + 6);
+  tx[PKT_CRC_OFS] = iap_data_check(tx, PKT_CRC_OFS);
   tx[tail + 7]  = 0xAD;
   tx[tail + 8]  = 0xDA;
   tx[tail + 9]  = 0xDD;
@@ -800,10 +1240,18 @@ void tcp_echoserver_spi_stream_poll(void)
     stream_drop_consec++;
     return;
   }
+
+  /* 已经在 tcp_write 里 COPY 走了, 现在把这 80 个点从队列里正式"消费"掉。
+   * 关中断: 保证 rd 的推进与 ISR 的 wr 比较是原子的。 */
+  __disable_irq();
+  ch_rd[0] = (uint16_t)(ch_rd[0] + SPI_SAMPLE_NUM);
+  ch_rd[1] = (uint16_t)(ch_rd[1] + SPI_SAMPLE_NUM);
+  ch_rd[2] = (uint16_t)(ch_rd[2] + SPI_SAMPLE_NUM);
+  __enable_irq();
     
 
   tcp_output(es->pcb);
-  stream_packet_ready = 0U;
+  w2_frame_cnt++;
   stream_drop_consec = 0;
   stream_stalled = 0;
 }
@@ -818,6 +1266,9 @@ void tcp_echoserver_spi_stream_poll(void)
   */
 void tcp_echoserver_init(void)
 {
+  /* W2 管道 -> 帧缓冲: 注册"块到达"回调 (由 AD7767 驱动在出块时调用) */
+  AD7767_SetBlockSink(w2_block_sink);
+
   tcp_echoserver_pcb = tcp_new();
 
   if (tcp_echoserver_pcb != NULL)
@@ -837,11 +1288,7 @@ void tcp_echoserver_init(void)
     }
   }
 
-  /* TIM7 已由 CubeMX (tim.c MX_TIM7_Init, main.c 调用) 初始化为 200us 周期,
-     此处不重复初始化; 等 0x05 命令到达时再用 HAL_TIM_Base_Start_IT(&htim7) 启动 */
-
-  /* 初始化三路 ADS8354 ADC 为 single SDO 模式 */
-  Ads8354Init();
+  /* TIM7 的 200us 旧采集路径已被 W2 管道取代 (Step 7), 这里不再启动它。 */
 }
 
 

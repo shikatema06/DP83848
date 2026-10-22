@@ -65,7 +65,7 @@ void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(MCU_OUT1_GPIO_Port, MCU_OUT1_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOE, GPIO_PIN_7|GPIO_PIN_8|USART3_RE_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOE, GPIO_PIN_7|USART3_RE_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOD, SPI2_NSS_Pin|SYNC_PD_AD7767_2_Pin|SPI3_NSS_Pin|SYNC_PD_AD7767_3_Pin
@@ -103,16 +103,22 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(MCU_OUT1_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PE7 PE8 USART3_RE_Pin */
-  GPIO_InitStruct.Pin = GPIO_PIN_7|GPIO_PIN_8|USART3_RE_Pin;
+  /*Configure GPIO pins : PE7 USART3_RE_Pin */
+  GPIO_InitStruct.Pin = GPIO_PIN_7|USART3_RE_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
 
+  /*Configure GPIO pin : DRDY_AD7767_3_Pin */
+  GPIO_InitStruct.Pin = DRDY_AD7767_3_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(DRDY_AD7767_3_GPIO_Port, &GPIO_InitStruct);
+
   /*Configure GPIO pin : DRDY_AD7767_2_Pin */
   GPIO_InitStruct.Pin = DRDY_AD7767_2_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(DRDY_AD7767_2_GPIO_Port, &GPIO_InitStruct);
 
@@ -137,15 +143,9 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(USART1_RE_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : DRDY_AD7767_3_Pin */
-  GPIO_InitStruct.Pin = DRDY_AD7767_3_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_PULLUP;
-  HAL_GPIO_Init(DRDY_AD7767_3_GPIO_Port, &GPIO_InitStruct);
-
   /*Configure GPIO pin : DRDY_AD7767_1_Pin */
   GPIO_InitStruct.Pin = DRDY_AD7767_1_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(DRDY_AD7767_1_GPIO_Port, &GPIO_InitStruct);
 
@@ -162,6 +162,13 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLDOWN;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(SYNC_PD_AD7767_1_GPIO_Port, &GPIO_InitStruct);
+
+  /* EXTI interrupt init*/
+  HAL_NVIC_SetPriority(EXTI9_5_IRQn, 1, 0);
+  HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
+
+  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 1, 0);
+  HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
 
 }
 

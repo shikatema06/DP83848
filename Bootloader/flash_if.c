@@ -70,6 +70,15 @@ int8_t FLASH_If_Erase_Sector(uint32_t EraseStartAddress)
     /* Guard: never touch sector 11 (net_config) or beyond */
     if (EraseStartAddress >= NET_CONFIG_START_ADDR)
         return -1;
+    /* Guard: 禁止擦 Bootloader 区（App 起点以下），
+    * 但必须放行 flag 扇区本身 —— meta_commit() 要整扇区擦它。 */
+    if (EraseStartAddress < USER_FLASH_FIRST_PAGE_ADDR) {
+         if (EraseStartAddress <  FLAG_SECTOR_START_ADDR ||
+             EraseStartAddress >= FLAG_SECTOR_END_ADDR)
+                return -1;
+    }
+
+
 
     erase.TypeErase    = FLASH_TYPEERASE_SECTORS;
     erase.Sector       = FLASH_Get_Sector(EraseStartAddress);

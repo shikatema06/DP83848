@@ -82,7 +82,13 @@ typedef int sys_prot_t;
 #define LWIP_PLATFORM_ASSERT(x) do {printf("Assertion \"%s\" failed at line %d in %s\n", \
                                      x, __LINE__, __FILE__); } while(0)
 
-/* Define random number generator function */
+/* Define random number generator function.
+ * 用 #ifndef 保护: 本工程有 App(LWIP/Target/lwipopts.h) 与 Bootloader
+ * (Bootloader/lwipopts.h) 两套 lwipopts, 后者自己定义了 LWIP_RAND。
+ * 此时再无条件 #define 会报 "LWIP_RAND redefined"（纯告警, 行为不变）。
+ * 加保护后 lwipopts 里的定义优先, 两边行为都不变。 */
+#ifndef LWIP_RAND
 #define LWIP_RAND() ((u32_t)rand())
+#endif
 
 #endif /* __CC_H__ */

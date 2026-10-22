@@ -9,8 +9,7 @@
 #define BOOT_SLOT_MAGIC     0x55AA0000U   /* BOOT_SLOT_ADDR 高 16 位 */
 #define BOOT_SLOT_ENCODE(id)     (BOOT_SLOT_MAGIC | ((id) & 0xFFU))
 #define BOOT_SLOT_DECODE(word)   ((word) & 0xFFU)
-#define SLOT_A_META_ADDR    0x0800FFD0U
-#define SLOT_B_META_ADDR    0x0800FFE0U
+
 
 
 #define IAP_SLOT_OK   0

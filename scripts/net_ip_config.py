@@ -26,9 +26,11 @@ FACTORY_IPS = [
     "172.16.169.1",
     "172.16.70.1",
     "172.16.170.1",
+    "172.16.71.1",
+    "172.16.171.1",
 ]
 
-CMD_LIST_IP = 0x09
+CMD_LIST_IP = 0x08
 CMD_SELECT_IP = 0x0A
 CMD_RESTORE_DEFAULT = 0x0B
 
@@ -38,14 +40,13 @@ def cmd_frame(cmd: int, byte3: int = 0) -> bytes:
 
 
 def parse_list_response(data: bytes) -> tuple[int, int, list[tuple[str, bool]]]:
-    # 固件响应帧 cmd 字节写死为 0x08，故同时兼容 0x08/0x09
-    if len(data) < 7 or data[0] != FRAME_SOF or data[2] not in (0x08, 0x09):
+    if len(data) < 7 or data[0] != FRAME_SOF or data[2] != CMD_LIST_IP:
         raise ValueError(f"unexpected LIST response: {data.hex()}")
     count = data[3]
     active = data[4]
     slots = []
     pos = 5
-    for _ in range(8):
+    for _ in range(10):
         ip = ".".join(str(b) for b in data[pos : pos + 4])
         valid = data[pos + 4] != 0
         slots.append((ip, valid))
@@ -96,7 +97,7 @@ def main() -> int:
         "--index",
         type=int,
         default=None,
-        help="slot index to select (0..7); interactive if omitted",
+        help="slot index to select (0..9); interactive if omitted",
     )
     args = parser.parse_args()
 

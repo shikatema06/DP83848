@@ -29,6 +29,7 @@
 /* USER CODE BEGIN Includes */
 #include "tcp_echoserver.h"
 #include "net_config.h"
+#include "ad7767.h"
 
 #include "i2c.h"
 /* USER CODE END Includes */
@@ -119,8 +120,28 @@ int main(void)
   MX_I2C2_Init();
   MX_TIM7_Init();
   /* USER CODE BEGIN 2 */
-  
-  tcp_echoserver_init();
+  AD7767_DwtInit();
+  tcp_echoserver_init();          /* 先注册块回调, 再唤醒器件, 免得开局的点被丢掉 */
+
+  /* 开机即唤醒三片 AD7767 (SYNC/PD 复位 + 等 tSETTLING, 约 15ms 阻塞)。
+   * 产品要求上电就连续采集: 上游只要发 0x05 就有数据, 不需要先发 adc 命令。
+   * ⚠ Sync 期间必须先关 DRDY 的 EXTI: 否则 ISR 会在"器件正在被 SYNC 复位"的
+   *   半途插进来读 SPI, 实测会让 CH2/CH3 的 SPI 从此每次读都超时 (缺陷待定位)。
+   *   adc 命令一直走的是"先 pause 再 InitAll"的顺序, 所以从未踩到。 */
+  AD7767_DrdyIrqSetEnable(0U);
+  AD7767_InitAll();
+  AD7767_DrdyIrqSetEnable(1U);
+
+  /* 三路读现在全部由各自器件的 DRDY 下降沿触发 (2026-10-21 起):
+   *   CH1 = PG15 -> EXTI15  ┐ 同在 EXTI15_10 向量
+   *   CH2 = PH12 -> EXTI12  ┘
+   *   CH3 = PE8  -> EXTI8     在 EXTI9_5 向量
+   * 两个向量的抢占优先级都是 1 -> 同级不嵌套 -> 三路读天然串行, 不会重入 SPI。
+   *
+   * 下面这次调用在 EXTI 方案里是"空操作且会主动关掉 TIM6" (见 ad7767.c 里
+   * AD7767_CH1_USE_EXTI 的说明)。保留它是为了: ① 回退到 TIM6 方案时无需改本文件;
+   * ② 让 tcp_echoserver 的 w2_pipeline_pause/resume 调用点语义保持不变。 */
+  AD7767_Ch1TickStart();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -204,11 +225,8 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     HAL_IncTick();
   }
   /* USER CODE BEGIN Callback 1 */
-  else if (htim->Instance == TIM7)
-  {
-    /* 200us 采样: 读 3 路 SPI ADC → 5 次平均 → 组帧 (逻辑在 tcp_echoserver.c) */
-    tcp_echoserver_tim7_isr();
-  }
+  /* TIM7 的旧 200us 采集已被 W2 管道取代 (Step 7), 不再从这里取数。
+   * TIM7 本身仍由 CubeMX 配置着, 但没有启动, 留着不影响任何东西。 */
   /* USER CODE END Callback 1 */
 }
 

@@ -3,7 +3,8 @@
  * @brief   Flash erase/write interface for IAP Bootloader.
  *
  *          Adapted from STM32Cube_FW_F4 LwIP_IAP flash_if.h.
- *          Application area: Sectors 4–10 (0x08010000 – 0x080DFFFF).
+ *          Application area: Sectors 5–9 (0x08020000 – 0x080BFFFF).
+            Sector 10 is flag/config area
  *          Sector 11 (0x080E0000) is reserved for net_config and MUST NOT be erased.
  */
 
@@ -15,22 +16,22 @@
 
 /* Bootloader 区 */
 #define BOOTLOADER_BASE_ADDR        0x08000000U
-#define BOOTLOADER_SIZE             (48U * 1024U)      /* 48KB, sector 0-2 */
+#define BOOTLOADER_SIZE             (128U * 1024U)      /* 128KB, sector 0-4 */
 
-/* Flag/Config 区（sector 3，可安全擦除，专门存 boot_request / slot_state） */
-#define FLAG_SECTOR_START_ADDR      0x0800C000U
-#define FLAG_SECTOR_END_ADDR        0x08010000U
+/* Flag/Config 区（sector 10，可安全擦除，专门存 boot_request / slot_state） */
+#define FLAG_SECTOR_START_ADDR      0x080C0000U
+#define FLAG_SECTOR_END_ADDR        0x080E0000U
 
 #include "boot_request.h"
 
 /* 槽管理标志区（sector 3 末尾）— BOOT_SLOT_ADDR 定义见 boot_request.h（App/Boot 共享） */
 
 /* App 区（Slot A + Slot B + Reserved） */
-#define USER_FLASH_FIRST_PAGE_ADDR  0x08010000U        /* App 区起始 */
+#define USER_FLASH_FIRST_PAGE_ADDR  0x08020000U        /* App 区起始 */
 #define USER_FLASH_END_ADDR         0x080E0000U        /* App 区结束（net_config 起始） */
 
-/* Slot A (sector 4,5,6 = 64+128+128KB = 320KB) */
-#define SLOT_A_START_ADDR           0x08010000U
+/* Slot A (sector 5,6 = 64+128+128KB = 256KB) */
+#define SLOT_A_START_ADDR           0x08020000U
 #define SLOT_A_END_ADDR             0x08060000U        /* 不含此地址 */
 #define SLOT_A_SIZE                 (SLOT_A_END_ADDR - SLOT_A_START_ADDR)  /* 320KB */
 
