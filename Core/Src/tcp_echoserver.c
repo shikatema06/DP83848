@@ -647,9 +647,6 @@ static int clamp_len(int n, int cap)
   return n;
 }
 
-/* 同步性诊断的启动时刻 (两枪法用, 不能阻塞等待) */
-static uint32_t s_sync_t0;
-
 /**
  * @brief 直方图分位数: 返回第 pct 百分位落在哪一档
  * @note  只为把 16 档 skew 直方图压成一个可打印的数, 不追求统计严谨。
@@ -1065,7 +1062,6 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
       w2_pipeline_pause();        /* 关 EXTI/TIM6: 采集与诊断不能同时跑 */
       AD7767_InitAll();           /* 三片默认 PowerDown, 不唤醒就没有 DRDY */
       AD7767_SyncStart();         /* 内部重开 EXTI15_10, 但只留 PH12 */
-      s_sync_t0 = AD7767_NowCycles();
       resp_len = snprintf(response, sizeof(response),
         "sync: started, acquisition PAUSED.\r\n"
         "send 'sync' again after >=10s ('syncend' to abort)\r\n");
@@ -1073,22 +1069,24 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
     else
     {
       const AD7767_SyncDiag_t *d = AD7767_SyncGet();
-      uint32_t dus = (uint32_t)((AD7767_NowCycles() - s_sync_t0) / AD7767_CYC_PER_US);
+      /* 时长用"触发数"换算: 32 个边沿 = 1ms, 永不回绕。
+       * 不能用 DWT 差值 —— CYCCNT 是 32 位, 168MHz 下 25.6s 回绕,
+       * 实测跑 68s 会被算成 17s(60s 窗口统计因此对不上)。 */
+      uint32_t ems = d->total_edges / 32U;
 
-      if (dus < 10000000UL)
+      if (d->total_edges < 320000U)     /* < 10 s */
       {
         resp_len = snprintf(response, sizeof(response),
           "sync: only %lu ms, need >=10s (still sampling)\r\n",
-          (unsigned long)(dus / 1000UL));
+          (unsigned long)ems);
       }
-      else if (d->total_edges == 0U)
+      else if (d->total_edges == 0U)    /* 理论上走不到, 保险 */
       {
         AD7767_SyncStop();
         w2_pipeline_resume();
         resp_len = snprintf(response, sizeof(response),
-          "sync: NO-DATA, 0 edges in %lu ms.\r\n"
-          "check: 'adc' ran? PH12 wired? device powered?\r\n",
-          (unsigned long)(dus / 1000UL));
+          "sync: NO-DATA, 0 edges.\r\n"
+          "check: 'adc' ran? PH12 wired? device powered?\r\n");
       }
       else
       {
@@ -1151,7 +1149,7 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
           " skew1: p99=%u(%uns) n=%lu  skew3: p99=%u(%uns) n=%lu\r\n"
           " win=%u drift=%lu.%02lu%%\r\n"
           " verdict: %s\r\n",
-          (unsigned long)(dus / 1000UL), (unsigned long)e,
+          (unsigned long)ems, (unsigned long)e,
           (unsigned long)(llpm / 1000UL), (unsigned long)((llpm % 1000UL) / 10UL),
           (unsigned long)(c2pm / 1000UL), (unsigned long)((c2pm % 1000UL) / 10UL),
           (unsigned long)(otherpm / 1000UL), (unsigned long)((otherpm % 1000UL) / 10UL),
