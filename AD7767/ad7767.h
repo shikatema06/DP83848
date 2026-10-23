@@ -25,6 +25,19 @@
 #define AD7767_CH1_USE_EXTI  1
 #endif
 
+/* ---- CH3 与 CH1 共用一条 EXTI 的读法 (2026-10-23, 方案 C) ----
+ * 背景: 三路时钟已同源(实测 DRDY 同步, LL=100%, skew p99=0);
+ *       但 PG15(CH1) 与 PA15(CH3) 都只能映射到 EXTI line15,
+ *       EXTI->EXTICR 一次只能选一个端口, 而 CH3 真正的 EXTI 脚 PE8 还没飞线。
+ * 做法: line15 保持给 PG15, 在 CH1 的下降沿中断里**顺带读一次 CH3 的 SPI3**。
+ *       CH3 自己的 EXTI(line8) 常关 —— PE8 上是 LED, 留着只会被噪声误触发。
+ * 判据: 进入 CH1 中断时 CH3 的 DRDY 早已为低(实测 skew=0), 数据一定就绪。
+ * 代价: CH1 的中断从读 1 路变成读 2 路, 约 8~11us; 可读窗口 30.76us, 余量约 2.8 倍。
+ * 回退: 置 0 即回到"三路各自 EXTI"的行为(此时 CH3 必须先把 PE8 飞线做出来)。 */
+#ifndef AD7767_CH3_SHARED_TRIGGER
+#define AD7767_CH3_SHARED_TRIGGER  1
+#endif
+
 /* ---- 坏值抑制参数 (2026-10-19 起, 2026-10-21 阈值改自适应) ----
  * 现象: CH1 读相位滑到 DRDY 更新边界时, 读出的 24bit 是"正确码的 1/2/8 位
  *       循环移位", 块值会跳到 ±8M LSB(台阶状), 而 late/ready 抓不到。
@@ -194,6 +207,11 @@ AD7767_Status_t AD7767_ReadRaw24(uint8_t ch, uint32_t *raw);
 int32_t AD7767_Sign24(uint32_t raw);
 int32_t AD7767_ToMicroVolt(uint32_t raw);
 uint8_t AD7767_DrdyIsLow(uint8_t ch);
+
+/* 覆盖某一路的"DRDY 电平检查"引脚(只影响电平判断, 不改它的 EXTI 配置)。
+ * 用途: CH3 的 DRDY 硬件接在 PA15, 但 s_dev[CH3] 里登记的是 PE8;
+ *       共享触发模式下必须让两处电平门控指向 PA15, 否则会被判成 NOT_READY。 */
+void AD7767_SetDrdyPin(uint8_t ch, GPIO_TypeDef *port, uint16_t pin);
 
 void AD7767_DwtInit(void);
 uint32_t AD7767_NowCycles(void);

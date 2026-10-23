@@ -64,6 +64,13 @@ static uint16_t           s_sync_ch3_pin  = GPIO_PIN_15;
 
 static void sync_sample_isr(void);
 
+/* ---- 方案 C: CH3 由 CH1 的中断顺带读 (见 ad7767.h 的 AD7767_CH3_SHARED_TRIGGER) ----
+ * s_drdy_ovr_* 把"DRDY 电平检查"改指到另一个引脚:
+ * CH3 的硬件 DRDY 在 PA15, 而 s_dev[CH3] 里登记的是 PE8(LED 脚)。 */
+static GPIO_TypeDef      *s_drdy_ovr_port[AD7767_CH_COUNT];
+static uint16_t           s_drdy_ovr_pin[AD7767_CH_COUNT];
+static uint8_t            s_ch3_shared;      /* 1 = CH3 已并入 CH1 的触发 */
+
 const volatile AD7767_Ch_t *AD7767_GetCh(uint8_t ch)
 {
     if (ch >= AD7767_CH_COUNT)
@@ -165,6 +172,19 @@ void AD7767_InitAll(void)
 
     /* 三片都退出掉电并已等够 tSETTLING, 从现在起 DRDY 才有意义 */
     s_armed = 1U;
+
+#if AD7767_CH3_SHARED_TRIGGER
+    /* 方案 C: CH3 的 DRDY 实际在 PA15, 而 line15 已归 PG15, 它自己的 EXTI 用不了。
+     * 做两件事:
+     *   ① 把 CH3 的 DRDY 电平检查改到 PA15 —— 否则两处门控都在查 PE8(LED 脚),
+     *      读 CH3 会一直返回 NOT_READY;
+     *   ② 关掉 CH3 的 EXTI(line8): PE8 无信号, 留着只会被 LED 噪声误触发。
+     * 必须放在 s_armed=1 之后: 之前三片掉电, DRDY 电平没有意义。 */
+    AD7767_SyncInit();                                   /* PA15 配成输入上拉 */
+    AD7767_SetDrdyPin(AD7767_CH3, GPIOA, GPIO_PIN_15);    /* 电平检查指向真实引脚 */
+    EXTI->IMR &= ~(uint32_t)DRDY_AD7767_3_Pin;            /* 关掉 line8 */
+    s_ch3_shared = 1U;
+#endif
 }
 
 
@@ -174,17 +194,19 @@ void AD7767_InitAll(void)
 
 uint8_t AD7767_DrdyIsLow(uint8_t ch)
 {
-    const AD7767_Device_t *dev;
-
     if (ch >= AD7767_CH_COUNT)
     {
         return 0U;
     }
 
-    dev = &s_dev[ch];
+    /* 1 = DRDY 为低 = 数据已就绪; 0 = 未就绪 -> 上层跳过本次。
+     * 有覆盖时查覆盖引脚: 共享触发模式下 CH3 必须查 PA15 而不是 PE8。 */
+    if (s_drdy_ovr_port[ch] != NULL)
+    {
+        return ((s_drdy_ovr_port[ch]->IDR & s_drdy_ovr_pin[ch]) != 0U) ? 0U : 1U;
+    }
 
-    /* 1 = DRDY 为低 = 数据已就绪; 0 = 未就绪 -> 上层跳过本次 */
-    return (HAL_GPIO_ReadPin(dev->drdy_port, dev->drdy_pin) == GPIO_PIN_RESET) ? 1U : 0U;
+    return (HAL_GPIO_ReadPin(s_dev[ch].drdy_port, s_dev[ch].drdy_pin) == GPIO_PIN_RESET) ? 1U : 0U;
 }
 
 static uint8_t drdy_is_low_fast(uint8_t ch)
@@ -196,9 +218,25 @@ static uint8_t drdy_is_low_fast(uint8_t ch)
         return 0U;
     }
 
+    if (s_drdy_ovr_port[ch] != NULL)
+    {
+        return ((s_drdy_ovr_port[ch]->IDR & s_drdy_ovr_pin[ch]) != 0U) ? 0U : 1U;
+    }
+
     dev = &s_dev[ch];
     /* 直读 IDR，比 HAL_GPIO_ReadPin 快，ISR 里用 */
     return ((dev->drdy_port->IDR & dev->drdy_pin) != 0U) ? 0U : 1U;
+}
+
+void AD7767_SetDrdyPin(uint8_t ch, GPIO_TypeDef *port, uint16_t pin)
+{
+    if (ch >= AD7767_CH_COUNT)
+    {
+        return;
+    }
+
+    s_drdy_ovr_port[ch] = port;
+    s_drdy_ovr_pin[ch]  = pin;
 }
 
 static void cs_write(uint8_t ch, uint8_t low)
@@ -601,9 +639,33 @@ void AD7767_OnDrdyPin(uint16_t gpio_pin)
      *   CH2 = PH12/pin12 ┘
      *   CH3 = PE8 /pin8   在 EXTI9_5 向量, 与上面同级 -> 不嵌套
      * 三个掩码必须两两不同(编译期断言保证), 否则会有一路永远命中不到。 */
-    if (gpio_pin == DRDY_AD7767_2_Pin)      { handle_trigger(AD7767_CH2); }
-    else if (gpio_pin == DRDY_AD7767_1_Pin) { handle_trigger(AD7767_CH1); }
-    else if (gpio_pin == DRDY_AD7767_3_Pin) { handle_trigger(AD7767_CH3); }  /* PE8  */
+    if (gpio_pin == DRDY_AD7767_2_Pin)
+    {
+        handle_trigger(AD7767_CH2);
+    }
+    else if (gpio_pin == DRDY_AD7767_1_Pin)
+    {
+        handle_trigger(AD7767_CH1);
+
+#if AD7767_CH3_SHARED_TRIGGER
+        /* 三路时钟同源 -> CH3 的 DRDY 与 CH1 同时到达(实测 LL=100%, skew p99=0),
+         * 所以顺带把 CH3 也读走: 它不需要自己的 EXTI, 也就不需要 PE8 飞线。
+         * 顺序不能反: CH1 的边沿是本次中断的起点, 先读它。 */
+        if (s_ch3_shared != 0U)
+        {
+            handle_trigger(AD7767_CH3);
+        }
+#endif
+    }
+    else if (gpio_pin == DRDY_AD7767_3_Pin)
+    {
+        /* 共享触发模式下 CH3 已经由 CH1 的中断读走, 这里必须跳过:
+         * 同一个 DRDY 窗口读两次, 第二次必返回 0x000000。 */
+        if (s_ch3_shared == 0U)
+        {
+            handle_trigger(AD7767_CH3);
+        }
+    }
 }
 
 void AD7767_Ch1TickIsr(void)
@@ -790,9 +852,14 @@ void AD7767_SyncStop(void)
 {
     s_sync_running = 0U;
 
-    /* 恢复 PG15/PE8 的触发能力, 并清掉屏蔽期间积压的沿,
-     * 否则恢复采集的瞬间会补进一串假触发。 */
-    EXTI->IMR |= (uint32_t)(DRDY_AD7767_1_Pin | DRDY_AD7767_3_Pin);
+    /* 恢复 PG15 的触发能力, 并清掉屏蔽期间积压的沿,
+     * 否则恢复采集的瞬间会补进一串假触发。
+     * PE8 只在"非共享触发"模式下恢复 —— 共享模式下它一直是关的(见 InitAll)。 */
+    EXTI->IMR |= (uint32_t)DRDY_AD7767_1_Pin;
+    if (s_ch3_shared == 0U)
+    {
+        EXTI->IMR |= (uint32_t)DRDY_AD7767_3_Pin;
+    }
     EXTI->PR   = (uint32_t)(DRDY_AD7767_1_Pin | DRDY_AD7767_2_Pin | DRDY_AD7767_3_Pin);
 
     HAL_NVIC_ClearPendingIRQ(EXTI15_10_IRQn);
