@@ -115,6 +115,10 @@ static volatile uint32_t stream_drop_cnt;      /* 累计丢帧数 */
 static volatile uint32_t stream_drop_consec;   /* 连续丢帧数 */
 static volatile uint8_t  stream_stalled;       /* 断流标志 */
 static volatile uint32_t w2_frame_cnt;         /* 累计成功发送的帧数 (0x1A 上报) */
+/* CH3 缺数据时仍发出的帧数 (2026-10-23 降级模式)。
+ * 用来区分"三路齐全"与"CH3 全 0"两种情况, 否则上位机看到 CH3 一条直线
+ * 无法判断是信号真的为 0 还是根本没采到。 */
+static volatile uint32_t stream_ch3_miss;
 
 /* 每通道点队列: ISR 推入 3 字节样本, 主循环取走 80 个组帧。
  * ch_wr/ch_rd 是单调递增的计数, 用 (wr - rd) 的 uint16 无符号差表示"在queue里的点数",
@@ -281,6 +285,7 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
     stream_drop_consec = 0U;
     stream_stalled = 0U;
     w2_frame_cnt = 0U;
+  stream_ch3_miss = 0U;
 
     /* 帧头是常量, 只填一次 */
     stream_frame[0] = 0x02;
@@ -765,10 +770,11 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
   else if (strcmp(cmd, "drop") == 0)
   {
     resp_len = snprintf(response, sizeof(response),
-      "Drop: total=%lu consec=%lu stall=%u\r\n",
+      "Drop: total=%lu consec=%lu stall=%u ch3miss=%lu\r\n",
       (unsigned long)stream_drop_cnt,
       (unsigned long)stream_drop_consec,
-      (unsigned)stream_stalled);
+      (unsigned)stream_stalled,
+      (unsigned long)stream_ch3_miss);
   }
   else if (strcmp(cmd, "adc") == 0)
   {
@@ -1318,6 +1324,7 @@ void tcp_echoserver_spi_stream_poll(void)
   err_t err;
   uint8_t c;
   uint8_t all_full = 1U;
+  uint8_t ch3_ok = 0U;      /* CH3 是否够 80 点 (0 = 本帧降级填 0) */
 
   if (stream_enabled == 0U)
     return;
@@ -1336,10 +1343,24 @@ void tcp_echoserver_spi_stream_poll(void)
     stream_stalled = 1U;
   }
 
-  /* ---- 三路都攒够 80 点才组帧 (口径: 三路各自 80 点) ---- */
+  /* ---- 组帧条件 (2026-10-23 起为降级模式) ----
+   * 原口径: 三路都攒够 80 点才发帧。
+   * 问题: CH3 的 DRDY 硬件仍在 PA15(PE8 未飞线), 采集侧永远 0 点 ->
+   *       实测 0x05 后 frames=0 / drop=0, 一帧都发不出来。
+   * 现在: CH1/CH2 必须各 80 点; CH3 不足则数据区填 0 并累加 stream_ch3_miss,
+   *       同时**不推进** CH3 的读指针(它已有的点一个都不丢, 飞线后自动恢复)。
+   * 要回到"三路必须齐全"的严格口径, 把 ch3_ok 的判断改成参与 all_full 即可。 */
   for (c = 0; c < SPI_CHAN_NUM; c++)
   {
-    if ((uint16_t)(ch_wr[c] - ch_rd[c]) < SPI_SAMPLE_NUM)
+    uint16_t avail = (uint16_t)(ch_wr[c] - ch_rd[c]);
+
+    if (c == 2U)
+    {
+      ch3_ok = (avail >= SPI_SAMPLE_NUM) ? 1U : 0U;   /* 可选通道, 不阻塞发帧 */
+      continue;
+    }
+
+    if (avail < SPI_SAMPLE_NUM)
     {
       all_full = 0U;
       break;
@@ -1347,6 +1368,11 @@ void tcp_echoserver_spi_stream_poll(void)
   }
   if (all_full == 0U)
     return;
+
+  if (ch3_ok == 0U)
+  {
+    stream_ch3_miss++;      /* 可观测: 有多少帧是在 CH3 缺数据的情况下发出的 */
+  }
 
   es = tcp_echoserver_stream_es;
   if (es == NULL || es->pcb == NULL)
@@ -1359,7 +1385,9 @@ void tcp_echoserver_spi_stream_poll(void)
   tx   = stream_frame;
   tail = PKT_TAIL_OFS;
 
-  /* ---- 从三路队列里各取 80 点, 按 24bit 大端铺进数据区 ---- */
+  /* ---- 从三路队列里各取 80 点, 按 24bit 大端铺进数据区 ----
+   * CH3 不足 80 点时整段填 0: 让上位机明确看到"这一路没有数据"。
+   * 不沿用上一帧旧值 —— 那会造出看起来正常、实际是历史值的假数据点。 */
   for (c = 0; c < SPI_CHAN_NUM; c++)
   {
     uint16_t r = ch_rd[c];
@@ -1367,12 +1395,22 @@ void tcp_echoserver_spi_stream_poll(void)
 
     for (i = 0; i < SPI_SAMPLE_NUM; i++)
     {
-      const uint8_t *s = ch_fifo[c][(uint16_t)((r + i) % CH_FIFO_PTS)];
       uint16_t o = (uint16_t)(PKT_HDR_LEN + (uint16_t)c * PKT_CH_BYTES + i * 3U);
 
-      tx[o + 0U] = s[0];
-      tx[o + 1U] = s[1];
-      tx[o + 2U] = s[2];
+      if ((c == 2U) && (ch3_ok == 0U))
+      {
+        tx[o + 0U] = 0x00U;
+        tx[o + 1U] = 0x00U;
+        tx[o + 2U] = 0x00U;
+      }
+      else
+      {
+        const uint8_t *s = ch_fifo[c][(uint16_t)((r + i) % CH_FIFO_PTS)];
+
+        tx[o + 0U] = s[0];
+        tx[o + 1U] = s[1];
+        tx[o + 2U] = s[2];
+      }
     }
   }
 
@@ -1405,7 +1443,11 @@ void tcp_echoserver_spi_stream_poll(void)
   __disable_irq();
   ch_rd[0] = (uint16_t)(ch_rd[0] + SPI_SAMPLE_NUM);
   ch_rd[1] = (uint16_t)(ch_rd[1] + SPI_SAMPLE_NUM);
-  ch_rd[2] = (uint16_t)(ch_rd[2] + SPI_SAMPLE_NUM);
+  if (ch3_ok != 0U)
+  {
+    /* CH3 本帧没被消费, 读指针不动: 它攒下的点一个都不丢 */
+    ch_rd[2] = (uint16_t)(ch_rd[2] + SPI_SAMPLE_NUM);
+  }
   __enable_irq();
     
 
