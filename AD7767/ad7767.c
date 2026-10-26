@@ -173,7 +173,21 @@ void AD7767_InitAll(void)
     /* 三片都退出掉电并已等够 tSETTLING, 从现在起 DRDY 才有意义 */
     s_armed = 1U;
 
-#if AD7767_CH3_SHARED_TRIGGER
+#if AD7767_SINGLE_TRIGGER_3CH
+    /* ---- 方案 B: 单触发读三路 (2026-10-26) ----
+     * ① CH3 的 DRDY 实际在 PA15(line15 已归 PG15), 电平门控必须覆盖过去,
+     *    否则读 CH3 会去查 PE8(LED 脚) -> 永远 NOT_READY;
+     * ② EXTI 只留 CH2(line12): 关掉 line15(PG15) 与 line8(PE8)。
+     *    不关的话 PG15 仍会每秒打 32k 次中断, 同一路数据被读两遍
+     *    (AD7767 一个窗口只能读一次, 第二次返回 0x000000);
+     * ③ s_ch3_shared 必须为 0: 方案 C 那个"CH1 顺带读 CH3"的补丁在 B 模式下会造成重复读。
+     * 必须放在 s_armed=1 之后: 之前三片掉电, DRDY 电平没有意义。 */
+    AD7767_SyncInit();                                   /* PA15 配成输入上拉 */
+    AD7767_SetDrdyPin(AD7767_CH3, GPIOA, GPIO_PIN_15);    /* 电平检查指向真实引脚 */
+    EXTI->IMR &= ~((uint32_t)DRDY_AD7767_1_Pin | (uint32_t)DRDY_AD7767_3_Pin);
+    EXTI->PR   = (uint32_t)(DRDY_AD7767_1_Pin | DRDY_AD7767_2_Pin | DRDY_AD7767_3_Pin);
+    s_ch3_shared = 0U;
+#elif AD7767_CH3_SHARED_TRIGGER
     /* 方案 C: CH3 的 DRDY 实际在 PA15, 而 line15 已归 PG15, 它自己的 EXTI 用不了。
      * 做两件事:
      *   ① 把 CH3 的 DRDY 电平检查改到 PA15 —— 否则两处门控都在查 PE8(LED 脚),
@@ -634,6 +648,24 @@ static void handle_trigger(uint8_t ch)
 
 void AD7767_OnDrdyPin(uint16_t gpio_pin)
 {
+#if AD7767_SINGLE_TRIGGER_3CH
+    /* ---- 方案 B: 单触发读三路 (2026-10-26) ----
+     * 只有 CH2/PH12 这一条 EXTI 在工作(InitAll 里已把 line15/line8 屏蔽),
+     * 一次中断里串行读三路。三路 DRDY 已由硬件单源时钟锁死(实测 LL=100%,
+     * drift=0.00%/67s), 所以"一次边沿代表三路都就绪"是成立的。
+     *
+     * 顺序 CH2 -> CH1 -> CH3:
+     *   CH2 是本次触发的源, 它的可读窗口最新鲜, 先读;
+     *   CH1/CH3 与它锁相, 再花 2×5.4us 仍在 30.76us 窗口内。
+     * 每路内部照旧做 DRDY 电平门控与 late 检查(handle_trigger -> ReadRaw24Isr),
+     * 所以哪怕将来时钟重新出现漂移, 也只会体现为 ready/late 计数, 不会读出脏码。 */
+    if (gpio_pin == DRDY_AD7767_2_Pin)
+    {
+        handle_trigger(AD7767_CH2);
+        handle_trigger(AD7767_CH1);
+        handle_trigger(AD7767_CH3);
+    }
+#else
     /* 引脚掩码 -> 通道 (2026-10-21 起的拓扑):
      *   CH1 = PG15/pin15 ┐ 同在 EXTI15_10 向量, 串行处理
      *   CH2 = PH12/pin12 ┘
@@ -666,6 +698,7 @@ void AD7767_OnDrdyPin(uint16_t gpio_pin)
             handle_trigger(AD7767_CH3);
         }
     }
+#endif /* AD7767_SINGLE_TRIGGER_3CH */
 }
 
 void AD7767_Ch1TickIsr(void)
@@ -855,11 +888,17 @@ void AD7767_SyncStop(void)
     /* 恢复 PG15 的触发能力, 并清掉屏蔽期间积压的沿,
      * 否则恢复采集的瞬间会补进一串假触发。
      * PE8 只在"非共享触发"模式下恢复 —— 共享模式下它一直是关的(见 InitAll)。 */
+#if AD7767_SINGLE_TRIGGER_3CH
+    /* 方案 B: 只该有 line12 在工作。若恢复 PG15, CH1 会被读两遍
+     * (一次来自它自己的沿, 一次来自 CH2 中断里的串行读) -> 第二个读回 0x000000。 */
+    EXTI->IMR &= ~((uint32_t)DRDY_AD7767_1_Pin | (uint32_t)DRDY_AD7767_3_Pin);
+#else
     EXTI->IMR |= (uint32_t)DRDY_AD7767_1_Pin;
     if (s_ch3_shared == 0U)
     {
         EXTI->IMR |= (uint32_t)DRDY_AD7767_3_Pin;
     }
+#endif
     EXTI->PR   = (uint32_t)(DRDY_AD7767_1_Pin | DRDY_AD7767_2_Pin | DRDY_AD7767_3_Pin);
 
     HAL_NVIC_ClearPendingIRQ(EXTI15_10_IRQn);
