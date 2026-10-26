@@ -118,12 +118,14 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/tcp_echoserver.c
    
     ${CMAKE_CURRENT_SOURCE_DIR}/AD7767/ad7767.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/HDC1010/hdc1010.c
 )
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
     ${CMAKE_CURRENT_SOURCE_DIR}/AD7767
+    ${CMAKE_CURRENT_SOURCE_DIR}/HDC1010
 )
 
 # Add project symbols (macros)
@@ -161,6 +163,7 @@ function(add_slot_app NAME LINK_SCRIPT VMAJ VMIN VPATCH)
     add_executable(${NAME})
     target_include_directories(${NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/AD7767
+        ${CMAKE_CURRENT_SOURCE_DIR}/HDC1010
     )
     target_sources(${NAME} PRIVATE
         ${MX_Application_Src}
@@ -168,6 +171,7 @@ function(add_slot_app NAME LINK_SCRIPT VMAJ VMIN VPATCH)
         ${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/tcp_echoserver.c
        
         ${CMAKE_CURRENT_SOURCE_DIR}/AD7767/ad7767.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/HDC1010/hdc1010.c
     )
     target_compile_definitions(${NAME} PRIVATE
         FW_VERSION_MAJOR=${VMAJ} FW_VERSION_MINOR=${VMIN} FW_VERSION_PATCH=${VPATCH}

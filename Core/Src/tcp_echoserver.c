@@ -22,6 +22,7 @@
 #include "net_config.h"
 #include "boot_request.h"
 #include "ad7767.h"
+#include "hdc1010.h"
 
 #if LWIP_TCP
 
@@ -83,6 +84,8 @@
 
 /* 健康监测参数 */
 #define HEALTH_RESP_LEN           26
+/* 下面两个只是"旧占位值"的存档 (25 °C / 50 %RH), 现在 resp[8..11] 已换成
+ * HDC1010 的真值 (2026-10-26), 保留宏是为了对照历史协议, 不要再拿去填响应。 */
 #define HEALTH_TEMP_EXP           0X0019
 #define HEALTH_HUMI_EXP           0X0032
 
@@ -335,18 +338,23 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
   case CMD_READ_VERSION:   /* 0x07 — 读版本号 */
     {
       int resp_len;
-      char resp[192];      /* 加了 Output 位宽行, 96 不够用了 */
+      char resp[256];      /* 96->192 是为 Output 位宽行; 192->256 是为 HDC1010 那行 */
       char ip_str[20];
+      HDC1010_Data_t hd;
+      HDC1010_GetLatest(&hd);
       net_config_format_active_ip(ip_str, sizeof(ip_str));
       resp_len = snprintf(resp, sizeof(resp),
         "Version %d.%d.%d, STM32F407 + DP83848 + AD7767\r\n"
         "Output: %dbit (24bit >> %d)\r\n"
         "Active IP: %s (idx %u)\r\n"
-        "Active slot: %c\r\n",
+        "Active slot: %c\r\n"
+        "HDC1010: %s @0x%02X\r\n",
         FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH,
         AD7767_STREAM_BITS, AD7767_STREAM_SHIFT,
         ip_str, (unsigned)net_config_get_active_index(),
-        tcp_echoserver_active_slot());
+        tcp_echoserver_active_slot(),
+        (hd.online != 0U) ? "online" : "OFFLINE",
+        (unsigned)hd.addr);
 
       tx_pbuf = pbuf_alloc(PBUF_TRANSPORT, resp_len, PBUF_RAM);
       if (tx_pbuf == NULL) return NULL;
@@ -366,14 +374,43 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
       resp[3] = FW_VERSION_MAJOR;
       resp[4] = FW_VERSION_MINOR;
       resp[5] = FW_VERSION_PATCH;
-      resp[6] = 0x00;
-
       resp[7] = health_check_index++;
 
-      resp[8] = (uint8_t)(HEALTH_TEMP_EXP>>8);
-      resp[9] = (uint8_t)(HEALTH_TEMP_EXP&0xFF);
-      resp[10]= (uint8_t)(HEALTH_HUMI_EXP>>8);
-      resp[11]= (uint8_t)(HEALTH_HUMI_EXP&0xFF);
+      /* [8..9] 温度整数 °C, [10..11] 湿度整数 %RH —— 语义与占位版 (0x0019/0x0032)
+       * 完全一致, 只是换成 HDC1010 的真值。无效时写与帧内相同的哨兵。
+       * [6] 原来是恒 0 的保留字节 (PC 端无解析代码), 这里复用成 HDC 状态:
+       *     0 = 正常, 1 = 从没读到过(离线/无器件), 2 = 读到过但已过期(>5s)。 */
+      {
+        HDC1010_Data_t hd;
+        HDC1010_GetLatest(&hd);
+
+        if (hd.valid == 0U)
+          resp[6] = 1U;
+        else if ((hd.online == 0U) || (hd.age_ms > HDC1010_STALE_MS))
+          resp[6] = 2U;
+        else
+          resp[6] = 0U;
+
+        if (resp[6] == 0U)
+        {
+          /* 0.01 单位 -> 整数单位, 四舍五入后再取低 16 位 */
+          int32_t  t_c = ((int32_t)hd.temp_c01 + (hd.temp_c01 >= 0 ? 50 : -50)) / 100;
+          uint16_t h_p = (uint16_t)(((uint32_t)hd.rh01 + 50U) / 100U);
+          uint16_t tv  = (uint16_t)(int16_t)t_c;
+
+          resp[8]  = (uint8_t)(tv >> 8);
+          resp[9]  = (uint8_t)(tv & 0xFFU);
+          resp[10] = (uint8_t)(h_p >> 8);
+          resp[11] = (uint8_t)(h_p & 0xFFU);
+        }
+        else
+        {
+          resp[8]  = (uint8_t)((uint16_t)HDC1010_TEMP_INVALID >> 8);
+          resp[9]  = (uint8_t)((uint16_t)HDC1010_TEMP_INVALID & 0xFFU);
+          resp[10] = (uint8_t)(HDC1010_HUMI_INVALID >> 8);
+          resp[11] = (uint8_t)(HDC1010_HUMI_INVALID & 0xFFU);
+        }
+      }
 
       /* [12..20] 三路 "当前值": 直接取 W2 管道最新 1 ms 块(24bit 平均)的高 16 位。
        * 老实现是 ADS8354 的 16bit 单次读(rx[2]<<8|rx[3] 对 AD7767 是无效字节),
@@ -680,10 +717,11 @@ static uint8_t hist_pct(const uint32_t *h, uint8_t n, uint32_t total, uint32_t p
 static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t len)
 {
   char cmd[32];
-  /* 768: help 的输出已到 ~602 字节 (命令列表还会继续长), 512 会触发
-   * -Wformat-truncation, 且 memcpy 会按"本应写入长度"越界读 response[]。
-   * 栈上多 256 字节: _estack 在 RAM 顶端, 余量充足 (_Min_Stack_Size 只是下限校验)。 */
-  char response[768];
+  /* 1280: 加了 hdc / hdcscan 两条命令后, help 的字面量总长已 ~690 字节,
+   * gcc 的最坏情况估算超过 768 -> -Wformat-truncation, 而且真的会截断帮助文本。
+   * (历史上 512 就踩过一次同样的坑, 当时提到 768。)
+   * 栈上多 512 字节: _estack 在 RAM 顶端, 余量充足 (_Min_Stack_Size 只是下限校验)。 */
+  char response[1280];
   int resp_len;
   uint16_t i, j;
 
@@ -719,6 +757,8 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
       "  sync     - 3x DRDY skew diag: 1st call starts, 2nd (>=10s) reports\r\n"
       "  syncend  - abort sync diag and resume acquisition\r\n"
       "  dwt      - DWT cycle counter self-test (W2 debug)\r\n"
+      "  hdc      - HDC1010 temp/humidity (I2C2 @0x40)\r\n"
+      "  hdcscan  - I2C scan 0x40..0x44 (wiring check)\r\n"
       "  help/?   - This help\r\n"
       "  <other>  - Echo back\r\n"
       "Binary frames (8 bytes): 0x02 0x01 <CMD> P3 00 00 0xDD 0xAA\r\n"
@@ -748,14 +788,76 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
   }
   else if (strcmp(cmd, "ver") == 0 || strcmp(cmd, "version") == 0)
   {
+    HDC1010_Data_t hd;
+    HDC1010_GetLatest(&hd);
     resp_len = snprintf(response, sizeof(response),
       "TCP Echo Server v%d.%d.%d\r\n"
       "STM32F407 + DP83848 + LwIP + AD7767x3, stream 738B\r\n"
       "Output: %dbit (24bit >> %d)\r\n"
-      "Active slot: %c\r\n",
+      "Active slot: %c\r\n"
+      "HDC1010: %s @0x%02X (age %lums, err %lu)\r\n",
       FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH,
       AD7767_STREAM_BITS, AD7767_STREAM_SHIFT,
-      tcp_echoserver_active_slot());
+      tcp_echoserver_active_slot(),
+      (hd.online != 0U) ? "online" : "OFFLINE",
+      (unsigned)hd.addr, (unsigned long)hd.age_ms, (unsigned long)hd.err_cnt);
+  }
+  else if (strcmp(cmd, "hdc") == 0)
+  {
+    /* 现场查温湿度: 数值 / 原始码 / 在线状态 / 错误计数 / 数据新鲜度。
+     * 只读缓存, 不发 I2C —— 命令跑在 lwIP 回调里, 不能阻塞。 */
+    HDC1010_Data_t hd;
+    uint32_t ta, ra;
+    const char *sign;
+
+    HDC1010_GetLatest(&hd);
+    sign = (hd.temp_c01 < 0) ? "-" : "";
+    ta = (uint32_t)((hd.temp_c01 < 0) ? -(int32_t)hd.temp_c01 : hd.temp_c01);
+    ra = (uint32_t)hd.rh01;
+
+    resp_len = snprintf(response, sizeof(response),
+      "HDC1010 @0x%02X  %s\r\n"
+      "  temp : %s%lu.%02lu C    (raw 0x%04X)\r\n"
+      "  rh   : %lu.%02lu %%RH  (raw 0x%04X)\r\n"
+      "  valid=%u online=%u age=%lums fail=%u\r\n"
+      "  ok=%lu err=%lu\r\n",
+      (unsigned)hd.addr,
+      (hd.online != 0U) ? "online" : "OFFLINE",
+      sign, (unsigned long)(ta / 100UL), (unsigned long)(ta % 100UL),
+      (unsigned)((uint16_t)hd.temp_raw),
+      (unsigned long)(ra / 100UL), (unsigned long)(ra % 100UL),
+      (unsigned)((uint16_t)hd.rh_raw),
+      (unsigned)hd.valid, (unsigned)hd.online, (unsigned long)hd.age_ms,
+      (unsigned)hd.fail_consec,
+      (unsigned long)hd.ok_cnt, (unsigned long)hd.err_cnt);
+  }
+  else if (strcmp(cmd, "hdcscan") == 0)
+  {
+    /* 地址扫描: 原理图已定 0x40(ADR0/ADR1 接地), 这条只用于现场确认
+     * "器件在不在 / I2C 通不通"。每次扫描最多 5 个地址 × 10 ms 超时。 */
+    uint8_t found[8];
+    uint8_t n = HDC1010_Scan(found, (uint8_t)sizeof(found));
+    uint8_t i;
+    int off;
+
+    off = clamp_len(snprintf(response, sizeof(response),
+                             "I2C2 scan 0x40..0x44: found %u\r\n", (unsigned)n),
+                    (int)sizeof(response));
+
+    for (i = 0U; i < n; i++)
+    {
+      if (off >= (int)sizeof(response) - 24)
+        break;
+      off += snprintf(response + off, sizeof(response) - (size_t)off,
+                      "  ACK 0x%02X%s\r\n", (unsigned)found[i],
+                      (found[i] == HDC1010_ADDR_7BIT) ? "  <- HDC1010" : "");
+    }
+    if (n == 0U)
+    {
+      off += snprintf(response + off, sizeof(response) - (size_t)off,
+                      "  (no ACK: not fitted, or SDA/SCL not wired)\r\n");
+    }
+    resp_len = clamp_len(off, (int)sizeof(response));
   }
   else if (strcmp(cmd, "uptime") == 0)
   {
@@ -1416,10 +1518,35 @@ void tcp_echoserver_spi_stream_poll(void)
 
   /* 帧头是常量, 0x05 时已填过; 这里保持 tail 之外的字节不动 */
 
-  tx[tail + 0] = 0;
-  tx[tail + 1] = 0;
-  tx[tail + 2] = 0;
-  tx[tail + 3] = 0;
+  /* ---- 温湿度快照 (HDC1010, 2026-10-26) ----
+   * 塞进旧协议 CoilTemp(727)/CoilHumi(729) 的位置与单位:
+   *   温度 int16 大端 0.01°C, 湿度 uint16 大端 0.01%RH。
+   * 帧长与字段位置不变, PC 端解析不受影响。
+   * 读不到/过期就写超量程哨兵 (0x7FFF / 0xFFFF) —— 上位机按"超出物理量程"
+   * 判定无效即可, 不需要额外标志位, 也不用改帧格式。
+   * 必须在 iap_data_check() 之前写: 校验和要覆盖这两个字段。 */
+  {
+    HDC1010_Data_t hd;
+    int16_t        t01;
+    uint16_t       h01;
+
+    HDC1010_GetLatest(&hd);
+    if ((hd.valid != 0U) && (hd.online != 0U) && (hd.age_ms <= HDC1010_STALE_MS))
+    {
+      t01 = hd.temp_c01;
+      h01 = hd.rh01;
+    }
+    else
+    {
+      t01 = HDC1010_TEMP_INVALID;
+      h01 = HDC1010_HUMI_INVALID;
+    }
+
+    tx[tail + 0] = (uint8_t)((uint16_t)t01 >> 8);
+    tx[tail + 1] = (uint8_t)((uint16_t)t01 & 0xFFU);
+    tx[tail + 2] = (uint8_t)(h01 >> 8);
+    tx[tail + 3] = (uint8_t)(h01 & 0xFFU);
+  }
   tx[tail + 4] = (uint8_t)(spi_pkg_index >> 8);
   tx[tail + 5] = (uint8_t)(spi_pkg_index & 0xFF);
   spi_pkg_index++;

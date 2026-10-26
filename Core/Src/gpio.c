@@ -56,9 +56,6 @@ void MX_GPIO_Init(void)
   __HAL_RCC_GPIOD_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(MCU_HDC_GPIO_Port, MCU_HDC_Pin, GPIO_PIN_RESET);
-
-  /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(RESET_PHY_GPIO_Port, RESET_PHY_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
@@ -77,15 +74,15 @@ void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOB, SPI1_NSS_Pin|SYNC_PD_AD7767_1_Pin, GPIO_PIN_RESET);
 
-  /*Configure GPIO pins : MCU_HDC_Pin RESET_PHY_Pin */
-  GPIO_InitStruct.Pin = MCU_HDC_Pin|RESET_PHY_Pin;
+  /*Configure GPIO pin : RESET_PHY_Pin */
+  GPIO_InitStruct.Pin = RESET_PHY_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOF, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : MII_INT_Pin MCU_IN1_Pin */
-  GPIO_InitStruct.Pin = MII_INT_Pin|MCU_IN1_Pin;
+  /*Configure GPIO pins : MII_INT_Pin MCU_IN1_Pin MCU_HDC_Pin */
+  GPIO_InitStruct.Pin = MII_INT_Pin|MCU_IN1_Pin|MCU_HDC_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOF, &GPIO_InitStruct);

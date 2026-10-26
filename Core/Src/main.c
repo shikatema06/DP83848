@@ -30,6 +30,7 @@
 #include "tcp_echoserver.h"
 #include "net_config.h"
 #include "ad7767.h"
+#include "hdc1010.h"
 
 #include "i2c.h"
 /* USER CODE END Includes */
@@ -120,6 +121,11 @@ int main(void)
   MX_I2C2_Init();
   MX_TIM7_Init();
   /* USER CODE BEGIN 2 */
+  /* HDC1010 温湿度: I2C2 已在上一行初始化好。这里只配好器件工作模式,
+   * 失败(写不进去/回读不一致)不阻塞启动 —— 只把状态记进缓存, 由 HDC1010_Poll()
+   * 用 1 s 退避自愈重试, 帧里先带"无效哨兵值"。 */
+  (void)HDC1010_Init();
+
   AD7767_DwtInit();
   tcp_echoserver_init();          /* 先注册块回调, 再唤醒器件, 免得开局的点被丢掉 */
 
@@ -152,6 +158,12 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     MX_LWIP_Process();
+
+    /* 温湿度: 纯软件时钟节流 (HAL_GetTick 的 1 ms SysTick), 内部每 40 ms 读一次
+     * 4 字节 I2C (约 0.45 ms), 失败自动退避到 1 s。放在组帧之前, 保证本帧拿到
+     * 的是最新的一份快照。绝不进 ISR, 也不占用任何硬件定时器。 */
+    HDC1010_Poll();
+
     tcp_echoserver_spi_stream_poll();
     net_config_poll();
   }
