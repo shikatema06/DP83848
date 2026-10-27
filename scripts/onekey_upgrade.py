@@ -302,7 +302,8 @@ def parse_stream_frame(buf, frame_len=None):
     738B（v2.x, AD7767 24bit）:
         [0:7]     帧头 02 01 25 31 32 33 34
         [7:727]   数据 720B = 3 通道 × 80 点 × 3B（大端 int24 补码）
-        [727:731] 保留 00 00 00 00
+        [727:729] 温度 int16 大端，0.01 °C（2026-10-27 起；之前恒 0）
+        [729:731] 湿度 uint16 大端，0.01 %RH（同上；无效时写 7FFF / FFFF）
         [731:733] 包序号 uint16 大端
         [733]     前 733B 的 8 位累加和
         [734:738] AD DA DD AA
@@ -342,6 +343,53 @@ def parse_stream_frame(buf, frame_len=None):
             out.append([(buf[off + i * 2] << 8) | buf[off + i * 2 + 1]
                         for i in range(STREAM_POINTS)])
     return pkg, out[0], out[1], out[2]
+
+
+# ---------------- 帧尾温湿度 (HDC1010, 2026-10-27 起) ----------------
+# 738B 帧的 [727:731] 原来恒为 0（旧协议写作"保留"），自 2026-10-27 固件起改为：
+#   [727:729] 温度 int16 大端，单位 0.01 °C
+#   [729:731] 湿度 uint16 大端，单位 0.01 %RH
+# 无器件/数据过期时固件写超量程哨兵 0x7FFF / 0xFFFF，本函数统一转成 None。
+# 498B 老帧没有这两个字段，同样返回 (None, None)。
+HDC_TEMP_OFS = 727
+HDC_HUMI_OFS = 729
+HDC_TEMP_INVALID = 0x7FFF
+HDC_HUMI_INVALID = 0xFFFF
+HDC_TEMP_RANGE = (-40.0, 125.0)     # HDC1010 物理量程
+HDC_HUMI_RANGE = (0.0, 100.0)
+
+
+def parse_hdc_tail(buf, frame_len=None):
+    """解析帧尾温湿度。
+
+    返回 (temp_c, rh_pct) 两个 float；以下情况返回 (None, None)：
+      · 帧长不是 738B（老 498B 帧没有该字段）
+      · 固件写了无效哨兵 0x7FFF / 0xFFFF
+      · 数值超出 HDC1010 物理量程（说明是脏数据）
+
+    注意：温湿度刷新率约 10 Hz（固件单次测量约 60 ms），而帧是 12.5 Hz，
+    所以相邻 1~2 帧会拿到同一个值，这是正常的，不是卡住。
+    """
+    if frame_len is None:
+        frame_len = sniff_frame_len(buf)
+    if frame_len != 738 or len(buf) < 738:
+        return None, None
+
+    t_raw = (buf[HDC_TEMP_OFS] << 8) | buf[HDC_TEMP_OFS + 1]
+    h_raw = (buf[HDC_HUMI_OFS] << 8) | buf[HDC_HUMI_OFS + 1]
+    if t_raw & 0x8000:                       # int16 补码
+        t_raw -= 0x10000
+
+    if t_raw == HDC_TEMP_INVALID or h_raw == HDC_HUMI_INVALID:
+        return None, None
+
+    temp_c = t_raw / 100.0
+    rh = h_raw / 100.0
+    if not (HDC_TEMP_RANGE[0] <= temp_c <= HDC_TEMP_RANGE[1]):
+        return None, None
+    if not (HDC_HUMI_RANGE[0] <= rh <= HDC_HUMI_RANGE[1]):
+        return None, None
+    return temp_c, rh
 
 
 def calc_channel_stats(vals):

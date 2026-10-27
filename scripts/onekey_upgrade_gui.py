@@ -42,6 +42,7 @@ from onekey_upgrade import (detect_slot, make_upload, read_active_slot,
                             list_ips, select_ip, restore_default_ip,
                             start_stream, stop_stream, read_version_text,
                             parse_stream_frame, calc_channel_stats,
+                            parse_hdc_tail,
                             parse_list_response, FACTORY_IPS,
                             CMD_READ_VERSION, CMD_LIST_IP,
                             sniff_frame_len, read_w2_stats, send_text_command,
@@ -719,6 +720,10 @@ class UpgradeGUI:
         self.acq_btn_stop.pack(side=tk.LEFT)
         self.acq_status = tk.StringVar(value="未采集")
         ttk.Label(row, textvariable=self.acq_status, foreground="blue").pack(side=tk.LEFT, padx=10)
+        # 温湿度（取自 738B 帧尾 [727:731]，HDC1010）
+        self.hdc_status = tk.StringVar(value="温湿度 -")
+        ttk.Label(row, textvariable=self.hdc_status,
+                  foreground="#b35c00").pack(side=tk.LEFT, padx=10)
 
         # 显示模式 / 单位 / 窗口 / 比例
         row = ttk.Frame(tab)
@@ -911,7 +916,11 @@ class UpgradeGUI:
             if not append:
                 # 表头：码值是"原始整数"（738B = int24 有符号，498B = uint16 无符号）
                 if mode == "raw":
-                    hdr = ["ch1_raw", "ch2_raw", "ch3_raw", "reserved", "pkg", "time"]
+                    # "reserved" 原来是恒 0 的保留列；2026-10-27 起固件在 [727:731]
+                    # 输出 HDC1010 温湿度，这里拆成 temp_c / rh 两列（进度 0.01，
+                    # 保留两位小数；无效帧写空字符串，便于 pandas 自动转 NaN）。
+                    hdr = ["ch1_raw", "ch2_raw", "ch3_raw",
+                           "temp_c", "rh", "pkg", "time"]
                 else:
                     hdr = ["time"]
                     for c in range(3):
@@ -930,6 +939,7 @@ class UpgradeGUI:
         self.acq_last_pkg = None
         self.acq_lost = 0
         self.acq_bad = 0
+        self.acq_hdc = (None, None)      # 最近一帧的 (温度 °C, 湿度 %RH)，None = 无效
         self.acq_noise = {0: None, 1: None, 2: None}
         self.acq_trend = {0: [], 1: [], 2: []}
         self.acq_mean_trend = {0: [], 1: [], 2: []}
@@ -1060,6 +1070,8 @@ class UpgradeGUI:
                         continue
                     self.acq_frame_len = flen
                     pkg, c1, c2, c3 = r
+                    # 温湿度必须在 buf 前移之前取（[727:731] 属于本帧尾部）
+                    self.acq_hdc = parse_hdc_tail(buf, flen)
                     buf = buf[flen:]
 
                     # 丢帧检测（uint16 回绕安全）
@@ -1127,8 +1139,12 @@ class UpgradeGUI:
                         self.csv_dev_ms = dev_ms
 
                         if self.acq_mode == "raw":
+                            hdc_t, hdc_h = self.acq_hdc
+                            t_txt = "" if hdc_t is None else f"{hdc_t:.2f}"
+                            h_txt = "" if hdc_h is None else f"{hdc_h:.2f}"
                             for i in range(80):
-                                writer.writerow([c1[i], c2[i], c3[i], 0, pkg,
+                                writer.writerow([c1[i], c2[i], c3[i],
+                                                 t_txt, h_txt, pkg,
                                                  self._fmt_ms(dev_ms + i)])
                             csv_flush()
                         else:
@@ -1194,6 +1210,13 @@ class UpgradeGUI:
             f"{self.acq_frame_len or '-'}B | {self.acq_fps:4.1f} fps | "
             f"包号 {self.acq_last_pkg if self.acq_last_pkg is not None else '-'} | "
             f"丢帧 {self.acq_lost} | 坏帧 {self.acq_bad}" + size_txt)
+
+        # 温湿度：498B 老帧或固件未接 HDC 时显示 "-"
+        hdc_t, hdc_h = getattr(self, "acq_hdc", (None, None))
+        if hdc_t is None or hdc_h is None:
+            self.hdc_status.set("温湿度 -（无器件/帧内无效）")
+        else:
+            self.hdc_status.set(f"温湿度 {hdc_t:.2f} °C / {hdc_h:.2f} %RH")
 
     @staticmethod
     def _fmt_ms(ms_of_day):
