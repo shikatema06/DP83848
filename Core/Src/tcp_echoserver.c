@@ -84,8 +84,10 @@
 
 /* 健康监测参数 */
 #define HEALTH_RESP_LEN           26
-/* 下面两个只是"旧占位值"的存档 (25 °C / 50 %RH), 现在 resp[8..11] 已换成
- * HDC1010 的真值 (2026-10-26), 保留宏是为了对照历史协议, 不要再拿去填响应。 */
+/* 下面两个只是"旧占位值"的存档 (25 °C / 50 %RH, **整数单位**), 不要再拿去填响应。
+ * 2026-10-26 resp[8..11] 换成 HDC1010 真值;
+ * 2026-10-27 起单位由"整数 °C / 整数 %RH"改为 **0.01 °C / 0.01 %RH**
+ * (与 738B 帧尾 [727:731] 同刻度, 三个出数点统一), 见 CMD_HEALTH_CHECK 分支。 */
 #define HEALTH_TEMP_EXP           0X0019
 #define HEALTH_HUMI_EXP           0X0032
 
@@ -376,9 +378,17 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
       resp[5] = FW_VERSION_PATCH;
       resp[7] = health_check_index++;
 
-      /* [8..9] 温度整数 °C, [10..11] 湿度整数 %RH —— 语义与占位版 (0x0019/0x0032)
-       * 完全一致, 只是换成 HDC1010 的真值。无效时写与帧内相同的哨兵。
-       * [6] 原来是恒 0 的保留字节 (PC 端无解析代码), 这里复用成 HDC 状态:
+      /* [8..9] 温度 0.01 °C (int16), [10..11] 湿度 0.01 %RH (uint16)。
+       *
+       * 【2026-10-27 协议变更】原来这里是"整数 °C / 整数 %RH"(沿用旧占位
+       * 0x0019=25 / 0x0032=50 的语义), 现改为 **0.01 单位, 与 738B 帧尾
+       * [727:731] 完全同刻度** —— 这样三处(帧尾 / 0x08 / hdc)读到的数是同一个,
+       * 上位机统一 /100 即得物理量, 不必再区分两套单位。
+       * **兼容性**: 老的解析器若按整数读, 会得到 100 倍的数值(如 3497 而非 35),
+       * 必须同步改; 仓库内唯一解析 0x08 的地方 tools/tcp_capture/tcp_capture.py
+       * 的 cmd_health() 已同步。
+       * 无效时写与帧内相同的哨兵 0x7FFF / 0xFFFF。
+       * [6] 原来是恒 0 的保留字节, 现在复用成 HDC 状态:
        *     0 = 正常, 1 = 从没读到过(离线/无器件), 2 = 读到过但已过期(>5s)。 */
       {
         HDC1010_Data_t hd;
@@ -393,15 +403,14 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
 
         if (resp[6] == 0U)
         {
-          /* 0.01 单位 -> 整数单位, 四舍五入后再取低 16 位 */
-          int32_t  t_c = ((int32_t)hd.temp_c01 + (hd.temp_c01 >= 0 ? 50 : -50)) / 100;
-          uint16_t h_p = (uint16_t)(((uint32_t)hd.rh01 + 50U) / 100U);
-          uint16_t tv  = (uint16_t)(int16_t)t_c;
+          /* 直接取缓存的 0.01 单位原值, 不取整 —— 与帧尾 [727:731] 逐位同源 */
+          uint16_t tv = (uint16_t)(int16_t)hd.temp_c01;   /* 0.01 °C, int16 */
+          uint16_t hp = hd.rh01;                          /* 0.01 %RH, uint16 */
 
           resp[8]  = (uint8_t)(tv >> 8);
           resp[9]  = (uint8_t)(tv & 0xFFU);
-          resp[10] = (uint8_t)(h_p >> 8);
-          resp[11] = (uint8_t)(h_p & 0xFFU);
+          resp[10] = (uint8_t)(hp >> 8);
+          resp[11] = (uint8_t)(hp & 0xFFU);
         }
         else
         {

@@ -251,24 +251,43 @@ def cmd_health(args):
 
     # 字段解析
     version = "{}.{}.{}".format(resp[3], resp[4], resp[5])
+    hdc_state = resp[6]          # 0=正常 1=从没读到过 2=已过期
     index = resp[7]
-    temp = (resp[8] << 8) | resp[9]
-    humi = (resp[10] << 8) | resp[11]
+    temp_raw = (resp[8] << 8) | resp[9]
+    humi_raw = (resp[10] << 8) | resp[11]
     adc1 = (resp[13] << 8) | resp[14]
     adc2 = (resp[16] << 8) | resp[17]
     adc3 = (resp[19] << 8) | resp[20]
 
+    # 温度是有符号 int16；(2026-10-27 起) 单位 0.01 °C / 0.01 %RH，
+    # 与 738B 帧尾 [727:731] 同刻度。0x7FFF / 0xFFFF 为无效哨兵。
+    temp_s = temp_raw - 0x10000 if temp_raw & 0x8000 else temp_raw
+    if temp_raw == 0x7FFF or humi_raw == 0xFFFF:
+        temp_txt = "无效(哨兵)"
+        humi_txt = "无效(哨兵)"
+    else:
+        temp_txt = "{:.2f} C".format(temp_s / 100.0)
+        humi_txt = "{:.2f} %RH".format(humi_raw / 100.0)
+
+    state_txt = {0: "0 正常", 1: "1 从没读到过(离线)", 2: "2 已过期"}.get(
+        hdc_state, "{} 未定义".format(hdc_state))
+
     print("\n[health] field parse:")
     print("  header   [0:3]   : {}  {}".format(resp[0:3].hex(' '), "OK" if hdr_ok else "FAIL"))
-    print("  version  [3:7]   : {}  (V{})".format(resp[3:7].hex(' '), version))
+    print("  version  [3:6]   : {}  (V{})".format(resp[3:6].hex(' '), version))
+    print("  hdc      [6]     : {:02X}  ({})".format(hdc_state, state_txt))
     print("  index    [7]     : {:02X}  ({})".format(resp[7], index))
-    print("  temp     [8:10]  : {}  ({} raw)".format(resp[8:10].hex(' '), temp))
-    print("  humi     [10:12] : {}  ({} raw)".format(resp[10:12].hex(' '), humi))
-    print("  sensor1  [12:15] : {}  (adc1=0x{:04X})".format(resp[12:15].hex(' '), adc1))
-    print("  sensor2  [15:18] : {}  (adc2=0x{:04X})".format(resp[15:18].hex(' '), adc2))
-    print("  sensor3  [18:21] : {}  (adc3=0x{:04X})".format(resp[18:21].hex(' '), adc3))
+    print("  temp     [8:10]  : {}  ({} = 0.01C -> {})".format(
+        resp[8:10].hex(' '), temp_s, temp_txt))
+    print("  humi     [10:12] : {}  ({} = 0.01%RH -> {})".format(
+        resp[10:12].hex(' '), humi_raw, humi_txt))
+    print("  sensor1  [12:15] : {}  (adc1=0x{:04X} = {})".format(resp[12:15].hex(' '), adc1, adc1))
+    print("  sensor2  [15:18] : {}  (adc2=0x{:04X} = {})".format(resp[15:18].hex(' '), adc2, adc2))
+    print("  sensor3  [18:21] : {}  (adc3=0x{:04X} = {})".format(resp[18:21].hex(' '), adc3, adc3))
     print("  checksum [21]    : {:02X}  (calc={:02X} {})".format(resp[21], cksum_calc, "OK" if cksum_ok else "FAIL"))
     print("  tail     [22:26] : {}  {}".format(resp[22:26].hex(' '), "OK" if tail_ok else "FAIL"))
+    print("  注: [12:20] 是 24bit 采样的高 16 位(raw>>8), 分辨率 256 LSB;"
+          " 完整 24bit 请用 0x05 流。")
 
     if hdr_ok and tail_ok and cksum_ok:
         print("\n[health] RESULT: PASS")
