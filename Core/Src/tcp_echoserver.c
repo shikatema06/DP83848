@@ -807,10 +807,12 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
     /* 现场查温湿度: 数值 / 原始码 / 在线状态 / 错误计数 / 数据新鲜度。
      * 只读缓存, 不发 I2C —— 命令跑在 lwIP 回调里, 不能阻塞。 */
     HDC1010_Data_t hd;
+    HDC1010_Diag_t dg;
     uint32_t ta, ra;
     const char *sign;
 
     HDC1010_GetLatest(&hd);
+    HDC1010_GetDiag(&dg);
     sign = (hd.temp_c01 < 0) ? "-" : "";
     ta = (uint32_t)((hd.temp_c01 < 0) ? -(int32_t)hd.temp_c01 : hd.temp_c01);
     ra = (uint32_t)hd.rh01;
@@ -820,7 +822,10 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
       "  temp : %s%lu.%02lu C    (raw 0x%04X)\r\n"
       "  rh   : %lu.%02lu %%RH  (raw 0x%04X)\r\n"
       "  valid=%u online=%u age=%lums fail=%u\r\n"
-      "  ok=%lu err=%lu\r\n",
+      "  ok=%lu err=%lu\r\n"
+      "  cfg  : 0x%04X (readback)\r\n"
+      "  last : wr hal=%lu err=0x%lX | rd hal=%lu err=0x%lX\r\n"
+      "  I2C2 : SR1=%08lX SR2=%08lX  SDA=%u SCL=%u\r\n",
       (unsigned)hd.addr,
       (hd.online != 0U) ? "online" : "OFFLINE",
       sign, (unsigned long)(ta / 100UL), (unsigned long)(ta % 100UL),
@@ -829,33 +834,93 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
       (unsigned)((uint16_t)hd.rh_raw),
       (unsigned)hd.valid, (unsigned)hd.online, (unsigned long)hd.age_ms,
       (unsigned)hd.fail_consec,
-      (unsigned long)hd.ok_cnt, (unsigned long)hd.err_cnt);
+      (unsigned long)hd.ok_cnt, (unsigned long)hd.err_cnt,
+      (unsigned)dg.cfg_rd,
+      (unsigned long)dg.wr_hal, (unsigned long)dg.wr_err,
+      (unsigned long)dg.rd_hal, (unsigned long)dg.rd_err,
+      (unsigned long)I2C2->SR1, (unsigned long)I2C2->SR2,
+      (unsigned)((GPIOF->IDR & GPIO_PIN_0) ? 1u : 0u),
+      (unsigned)((GPIOF->IDR & GPIO_PIN_1) ? 1u : 0u));
   }
   else if (strcmp(cmd, "hdcscan") == 0)
   {
     /* 地址扫描: 原理图已定 0x40(ADR0/ADR1 接地), 这条只用于现场确认
      * "器件在不在 / I2C 通不通"。每次扫描最多 5 个地址 × 10 ms 超时。 */
     uint8_t found[8];
-    uint8_t n = HDC1010_Scan(found, (uint8_t)sizeof(found));
+    uint8_t n = HDC1010_ScanRange(0x08u, 0x77u, found, (uint8_t)sizeof(found));
     uint8_t i;
     int off;
+    HDC1010_Data_t hd;
+    HDC1010_GetLatest(&hd);        /* 用驱动当前实际使用的地址做标记, 不写死 0x40 */
 
     off = clamp_len(snprintf(response, sizeof(response),
-                             "I2C2 scan 0x40..0x44: found %u\r\n", (unsigned)n),
+                             "I2C2 scan 0x08..0x77: found %u  (SDA=%u SCL=%u)\r\n",
+                             (unsigned)n,
+                             (unsigned)((GPIOF->IDR & GPIO_PIN_0) ? 1u : 0u),
+                             (unsigned)((GPIOF->IDR & GPIO_PIN_1) ? 1u : 0u)),
                     (int)sizeof(response));
 
-    for (i = 0U; i < n; i++)
+    /* 注意: n 可能大于 sizeof(found)（假 ACK 多时），打印必须按 found 的实际容量收住，
+     * 否则会越界读栈（2026-10-27 踩过一次，表现为整机失联）。 */
+    for (i = 0U; (i < n) && (i < (uint8_t)sizeof(found)); i++)
     {
-      if (off >= (int)sizeof(response) - 24)
+      if (off >= (int)sizeof(response) - 32)
         break;
       off += snprintf(response + off, sizeof(response) - (size_t)off,
                       "  ACK 0x%02X%s\r\n", (unsigned)found[i],
-                      (found[i] == HDC1010_ADDR_7BIT) ? "  <- HDC1010" : "");
+                      (found[i] == hd.addr) ? "  <- HDC1010" : "");
+    }
+    if (n > (uint8_t)sizeof(found))
+    {
+      off += snprintf(response + off, sizeof(response) - (size_t)off,
+                      "  ... (total %u, only first %u shown)\r\n",
+                      (unsigned)n, (unsigned)sizeof(found));
     }
     if (n == 0U)
     {
       off += snprintf(response + off, sizeof(response) - (size_t)off,
                       "  (no ACK: not fitted, or SDA/SCL not wired)\r\n");
+    }
+    resp_len = clamp_len(off, (int)sizeof(response));
+  }
+  else if (strcmp(cmd, "hdcreg") == 0)
+  {
+    /* 原始时序探针: 打印 8 步的 HAL 返回值, 用来判定 NACK 发生在哪一段
+     * (地址段 / 指针段 / 数据段), 以及 16bit 与 8bit 指针哪种形态被接受。 */
+    static const char *nm[8] = {"rd cfg 2B", "isready", "wr 00 00",
+                                "rd 4B", "rd 4B", "rd 2B", "wr 02", "rd 2B"};
+    static const uint8_t is_rd[8] = {1u, 0u, 0u, 1u, 1u, 1u, 0u, 1u};
+    static const uint8_t cand[2] = {0x40u, 0x41u};
+    HDC1010_Raw_t rp;
+    uint8_t c, k;
+    int off = 0;
+
+    off += snprintf(response + off, sizeof(response) - (size_t)off,
+                    "raw probe  (SDA=%u SCL=%u)\r\n",
+                    (unsigned)((GPIOF->IDR & GPIO_PIN_0) ? 1u : 0u),
+                    (unsigned)((GPIOF->IDR & GPIO_PIN_1) ? 1u : 0u));
+
+    for (c = 0u; c < 2u; c++)
+    {
+      HDC1010_RawProbe(cand[c], &rp);
+      off += snprintf(response + off, sizeof(response) - (size_t)off,
+                      " @0x%02X\r\n", (unsigned)cand[c]);
+      for (k = 0u; k < HDC1010_RAW_STEPS; k++)
+      {
+        if (off >= (int)sizeof(response) - 72)
+          break;
+        if (is_rd[k] != 0u)
+          off += snprintf(response + off, sizeof(response) - (size_t)off,
+                          "  %u %-12s hal=%lu ec=0x%lX  %02X %02X %02X %02X\r\n",
+                          (unsigned)k, nm[k], (unsigned long)rp.st[k],
+                          (unsigned long)rp.ec[k],
+                          rp.buf[0], rp.buf[1], rp.buf[2], rp.buf[3]);
+        else
+          off += snprintf(response + off, sizeof(response) - (size_t)off,
+                          "  %u %-12s hal=%lu ec=0x%lX\r\n",
+                          (unsigned)k, nm[k], (unsigned long)rp.st[k],
+                          (unsigned long)rp.ec[k]);
+      }
     }
     resp_len = clamp_len(off, (int)sizeof(response));
   }
