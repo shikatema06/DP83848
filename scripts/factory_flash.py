@@ -234,6 +234,20 @@ def flash_direct(cli: str, boot: Path, app: Path, erase: bool, reset: bool, dry_
             print("[+] 复位芯片 ...")
             run_cli(cli, ["-rst"], dry_run)
 
+            # ---- 关键：确保内核真的开始执行 ----
+            # 现象（2026-10-27 反复踩到）：烧完 flash 内容/flags/CRC 三方全对，但板子
+            # ping 不通、SWD 读 VTOR=0，看起来像"bootloader 不跳转"。
+            # 根因：本板 ST-Link 未接 nRST，CLI 的 -rst 只能做「软件复位」
+            #      （连接时日志固定打印 "Reset mode : Software reset"，从未出现 Hardware reset）；
+            #      而每次 `-c port=SWD` 连接都会把内核 halt 住，配合调试器默认的
+            #      halt-after-reset，软复位后内核可能一直停在复位向量上不执行。
+            # 处置：再补一条 -g，强制从 Bootloader 入口(0x08000000)起跑。它走的是
+            #      正常启动路径（iap_slot 判据 -> HAL_Delay(500) -> jump_to_app），
+            #      一旦通了同时也证明启动链完好。实测可稳定恢复。
+            # 手工兜底命令同样是这一条。
+            print("[+] 强制从 Bootloader 入口起跑 (-g 0x08000000) ...")
+            run_cli(cli, ["-g", "0x08000000"], dry_run)
+
     print("\n" + "=" * 64)
     if dry_run:
         print("DRY-RUN 完成（未执行任何烧写）。去掉 --dry-run 实际烧录。")
@@ -242,6 +256,8 @@ def flash_direct(cli: str, boot: Path, app: Path, erase: bool, reset: bool, dry_
         print("  串口 USART1: 'BOOT' -> 'BOOT OK'")
         print("  TCP 1030   : ver 命令返回 'Active slot: A'")
         print("  若串口循环打印 'NO APP'，说明标志区未生效，请重烧或检查 SWD 连接。")
+        print("  若 ping 不通（flash/flags 已校验通过）: 内核可能被调试器停在复位向量，敲")
+        print("      STM32_Programmer_CLI -c port=SWD -g 0x08000000")
     print("=" * 64)
 
 
