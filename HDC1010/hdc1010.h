@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file    hdc1010.h
  * @brief   TI HDC1010 / HDC1080 温湿度传感器驱动 (I2C2, PF0=SDA / PF1=SCL)
  *
@@ -31,13 +31,7 @@
 /*  配置                                                                      */
 /* -------------------------------------------------------------------------- */
 
-/* 7bit 从机地址 = 0x40 + (ADR1 << 1) + ADR0
- *
- * 原理图上 U21 的 ADR0/ADR1 短接后接 GND -> 0x40。
- * 2026-10-27 上板实测确认：**0x40 才是能读写的真地址**（`hdcreg` 在该地址能读到
- * CONFIG=0x2000）。期间 0x41 曾回过一次假 ACK（IsDeviceReady 在这条总线上不可靠）。
- *
- * Init() 仍会按候选表逐个试（写配置+回读校验），换板/改板后不用改代码。 */
+/* 7bit 从机地址: 0x40 + (ADR1 << 1) + ADR0, 本板两脚接地 => 0x40 */
 #define HDC1010_ADDR_7BIT        0x40u
 #define HDC1010_ADDR_FIRST       0x40u      /* 扫描范围 0x40..0x44 */
 #define HDC1010_ADDR_LAST        0x44u
@@ -59,12 +53,10 @@
 #define HDC1010_CFG_CONTINUOUS   0x2000u
 #define HDC1010_CFG_SINGLE       0x0000u
 
-/* 编译开关: 1 = 单次模式 (每帧触发一次并等待转换), 0 = 连续模式
- *
- * **2026-10-27 上板实测后固定为单次模式 (1)**：这颗片子在本板上写 0x2000(bit13=1)
- * 之后所有"触发/读结果"全部 NACK，只有读 CONFIG 还能通（回读到 0x2000）。
- * 把 bit13 清 0 写回去才恢复正常 —— 所以 bit13 在本器件上应视为"复位/停止"而非
- * 数据手册里的连续模式位。CFG 一律用 0x0000: 不复位、单次、14bit T + 14bit RH、加热关。 */
+/* 编译开关: 1 = 单次模式 (写指针触发 → 等转换 → 读结果), 0 = 连续模式读法
+ * 【2026-10-27 第 2 步实验：第 1 步把 CFG 改成 0x0000 仍然读不出值，
+ *   判断是"单次模式下写完指针必须等约 15.9 ms 才出数据，而现在读完立刻读"。
+ *   本步只把这个开关打开，用已有的 trigger + 20 ms + receive 路径验证。】 */
 #ifndef HDC1010_MODE_SINGLE
 #define HDC1010_MODE_SINGLE      1
 #endif
@@ -81,10 +73,13 @@
 #define HDC1010_BUS_RECOVER      1
 #endif
 
-#define HDC1010_CFG_VALUE        (HDC1010_MODE_SINGLE ? HDC1010_CFG_SINGLE : HDC1010_CFG_CONTINUOUS)
+/* 【2026-10-27 第 1 步实验：只改这一个变量】
+ * 实测本器件 CONFIG 的 bit13=1(0x2000) 时，触发转换与读取结果全部 NACK，只有读写 CONFIG 能通。
+ * 这里强制写 0x0000（不复位 / 单次 / 14bit+14bit / 加热关），**读法保持不动**
+ * （HDC1010_MODE_SINGLE 仍为 0，走的还是"读 4 字节"那条路径），以便单独观察这一个变量的影响。 */
+#define HDC1010_CFG_VALUE        0x0000u
 
-#define HDC1010_POLL_MS          40u        /* 软时钟轮询周期 (触发→读两阶段共用) */
-#define HDC1010_CONV_MS          25u        /* 单次转换等待: 14bit+14bit 典型 15.9 ms, 留 1.5 倍余量 */
+#define HDC1010_POLL_MS          40u        /* 软时钟轮询周期 (连续模式 88.9 ms 才更新一次) */
 #define HDC1010_RETRY_MS         1000u      /* 连续失败后的重试周期, 避免超时拖累主循环 */
 #define HDC1010_TIMEOUT_MS       10u        /* 单次 I2C 超时 (读 4 字节实际约 0.45 ms) */
 #define HDC1010_SMOOTH_N         4u         /* 滑动平均点数 (沿用旧工程 SMOOTH_TEMP_NUMBER) */
@@ -128,14 +123,15 @@ typedef struct {
     uint32_t ok_cnt;     /* 累计成功次数 */
 } HDC1010_Data_t;
 
-/* 诊断快照: 现场排查"到底是 ACK 失败、读失败、还是配置没生效"用 */
+/* 诊断快照: 只为"看见"失败发生在哪一步, 不改变任何行为 */
 typedef struct {
-    uint32_t wr_hal;     /* 最近一次寄存器写的 HAL 返回值 (0=HAL_OK) */
-    uint32_t wr_err;     /* 该次调用后的 hi2c2.ErrorCode */
+    uint32_t wr_hal;     /* 最近一次寄存器写的 HAL 返回值 (0=HAL_OK, 1=ERROR, 2=BUSY, 3=TIMEOUT) */
+    uint32_t wr_err;     /* 该次调用后的 hi2c2.ErrorCode (0x4 = AF/NACK) */
     uint32_t rd_hal;     /* 最近一次寄存器读的 HAL 返回值 */
     uint32_t rd_err;     /* 该次调用后的 hi2c2.ErrorCode */
     uint16_t cfg_rd;     /* CONFIG 回读值 */
-    uint8_t  addr;       /* 实际使用的地址 */
+    uint8_t  rx[4];      /* 最近一次读到的 4 字节原样 */
+    uint8_t  addr;
 } HDC1010_Diag_t;
 
 /* -------------------------------------------------------------------------- */
@@ -157,25 +153,8 @@ void HDC1010_GetLatest(HDC1010_Data_t *out);
 /** 取诊断快照 (最近一次读写返回码 + CONFIG 回读值), 不产生 I2C 流量 */
 void HDC1010_GetDiag(HDC1010_Diag_t *out);
 
-/* 原始时序探针: 用来区分"寄存器指针宽度不对"还是"这压根不是 I2C 器件"。
- * 每步记录 HAL 返回值与 ErrorCode, 由 hdcreg 命令打印。
- * 步骤: 0=IsDeviceReady 1=写{02,20,00} 2=写{02} 3=写{02,20}
- *       4=写{00,00} 5=读4B 6=写{00} 7=读4B */
-#define HDC1010_RAW_STEPS  8u
-typedef struct {
-    uint32_t st[HDC1010_RAW_STEPS];   /* HAL 返回值 */
-    uint32_t ec[HDC1010_RAW_STEPS];   /* ErrorCode */
-    uint8_t  buf[4];                  /* 最后一次读到的数据 */
-    uint8_t  n;                       /* 最后一次读到的字节数 */
-} HDC1010_Raw_t;
-
-void HDC1010_RawProbe(uint8_t addr7, HDC1010_Raw_t *out);
-
 /** 扫描 0x40..0x44, 返回找到的个数, 并把有应答的地址写进 found[] */
 uint8_t HDC1010_Scan(uint8_t *found, uint8_t max);
-
-/** 扫描任意网段 [first, last] (现场排查用: 全 0x08..0x77 看总线上到底有谁) */
-uint8_t HDC1010_ScanRange(uint8_t first, uint8_t last, uint8_t *found, uint8_t max);
 
 /** 自检: 重新读 CONFIG 并与期望值比对 (不触发测量, 不更新温湿度缓存) */
 HDC1010_Status_t HDC1010_SelfTest(void);
@@ -184,3 +163,6 @@ HDC1010_Status_t HDC1010_SelfTest(void);
 HDC1010_Status_t HDC1010_Reset(void);
 
 #endif /* HDC1010_DRIVER_H */
+
+
+
