@@ -201,6 +201,20 @@ void AD7767_InitAll(void)
 #endif
 }
 
+/**
+ * @brief 现场救急: 不重启整机, 重新走一遍完整初始化
+ * @note  用于器件被掉电毛刺/外部干扰打乱状态、DRDY 不再翻转的情况(2026-10-29 遇到:
+ *        断电重启后三路 DRDY 恒高、adc 三路 miss=8/8/8)。
+ *        流程复用 InitAll: 先按住三片 -> 逐片 SYNC -> 等 tSETTLING -> 重新挂 EXTI。
+ *        必须先摘中断: 半初始化状态下进 ISR 会读到脏码并污染 1 ms 块。
+ */
+void AD7767_Reinit(void)
+{
+    AD7767_DrdyIrqSetEnable(0u);
+    AD7767_InitAll();
+    AD7767_DrdyIrqSetEnable(1u);
+}
+
 
 /* -------------------------------------------------------------------------- */
 /*  读取                                                                       */

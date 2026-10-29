@@ -768,6 +768,7 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
       "  dwt      - DWT cycle counter self-test (W2 debug)\r\n"
       "  hdc      - HDC1010 temp/humidity (I2C2 @0x40)\r\n"
       "  hdcscan  - I2C scan 0x40..0x44 (wiring check)\r\n"
+      "  reinit   - re-SYNC AD7767 + re-init HDC1010 (recover)\r\n"
       "  help/?   - This help\r\n"
       "  <other>  - Echo back\r\n"
       "Binary frames (8 bytes): 0x02 0x01 <CMD> P3 00 00 0xDD 0xAA\r\n"
@@ -879,6 +880,18 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
                       "  (no ACK: not fitted, or SDA/SCL not wired)\r\n");
     }
     resp_len = clamp_len(off, (int)sizeof(response));
+  }
+  else if (strcmp(cmd, "reinit") == 0)
+  {
+    /* 现场救急: 重新同步 AD7767(重打 SYNC) + 重配 HDC1010(I2C2 软复位)。
+     * 用于器件状态被掉电毛刺/外部干扰打乱、DRDY 不再翻转或 I2C 卡死的情况。
+     * 不重启整机, 也不影响正在跑的 TCP 连接。 */
+    AD7767_Reinit();
+    (void)HDC1010_Init();
+    resp_len = clamp_len(snprintf(response, sizeof(response),
+                                  "reinit: AD7767 SYNC re-issued, HDC1010 + I2C2 re-inited\r\n"
+                                  "  (then try: adc / trig / hdcscan)\r\n"),
+                         (int)sizeof(response));
   }
   else if (strcmp(cmd, "uptime") == 0)
   {

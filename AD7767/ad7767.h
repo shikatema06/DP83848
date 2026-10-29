@@ -219,6 +219,9 @@ const AD7767_SyncDiag_t *AD7767_SyncGet(void);
 #define AD7767_SYNC_TICK_NS     60u
 
 void AD7767_InitAll(void);
+
+/** 重新初始化(摘中断 -> InitAll -> 挂中断)，用于器件状态被打乱后现场恢复 */
+void AD7767_Reinit(void);
 void AD7767_PowerDownAll(void);
 void AD7767_Sync(uint8_t ch);
 AD7767_Status_t AD7767_ReadRaw24(uint8_t ch, uint32_t *raw);

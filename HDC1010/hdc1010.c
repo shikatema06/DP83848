@@ -86,6 +86,13 @@ static void hdc1010_bus_recover(void)
     GPIO_InitTypeDef g = {0};
     uint8_t i;
 
+    /* 先硬复位外设: PE=0 -> SWRST 置位/清零 (RM0090 要求 PE=0 时才能置 SWRST)。
+     * 不做这一步的话, BUSY 粘住时 HAL_I2C_DeInit/Init 都掰不回来 —— 实测卡死
+     * 一小时后仍然是 SR2.BUSY=1 且两条线被外设拉低。 */
+    I2C2->CR1 &= ~I2C_CR1_PE;
+    I2C2->CR1 |= I2C_CR1_SWRST;
+    I2C2->CR1 &= ~I2C_CR1_SWRST;
+
     HAL_I2C_DeInit(&hi2c2);              /* 之后 PF0/PF1 回到复位态(浮空输入) */
 
     g.Pin   = GPIO_PIN_1;                /* PF1 = I2C2_SCL */
@@ -193,6 +200,21 @@ HDC1010_Status_t HDC1010_Init(void)
 #if HDC1010_BUS_RECOVER
     s_busy_consec = 0u;
 #endif
+
+    /* ---- 硬复位 I2C2 外设 ----
+     * F4 的 I2C 一旦在传输中途被打断, SR2.BUSY 会永久粘住, 而且外设会一直把
+     * SCL/SDA 拉在低电平。实测判据(2026-10-29): 把 PF0/PF1 临时切成纯输入后读
+     * GPIOF->IDR = 1/1 —— 说明总线上拉完好、没有外部钳位, 是外设自己在拉低。
+     * 这种状态任何传输都只会 TIMEOUT, 必须软件复位整块外设:
+     *   RM0090 要求 SWRST 只能在 PE=0 时置位(否则写不进去), 所以先关 PE,
+     *   再置位/清零 SWRST, 最后 HAL_I2C_Init() 把 PE/CCR/TRISE 配回去。 */
+    {
+        I2C2->CR1 &= ~I2C_CR1_PE;
+        I2C2->CR1 |= I2C_CR1_SWRST;
+        I2C2->CR1 &= ~I2C_CR1_SWRST;
+        hi2c2.State = HAL_I2C_STATE_RESET;   /* 让 HAL_I2C_Init 重新走 MspInit(引脚 AF4) */
+        (void)HAL_I2C_Init(&hi2c2);
+    }
 
     /* 配 CONFIG 并回读校验: 位定义如果和手册不符, 这里会立刻暴露成 ERR_CONFIG,
      * 而不是等到读数莫名其妙时才查。回读不一致不影响继续跑 (器件可能已经在转换)。 */
