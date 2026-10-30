@@ -222,6 +222,10 @@ void AD7767_InitAll(void);
 
 /** 重新初始化(摘中断 -> InitAll -> 挂中断)，用于器件状态被打乱后现场恢复 */
 void AD7767_Reinit(void);
+
+/** 裸 SPI 读一个寄存器(不看 DRDY)。诊断用: 区分"芯片没活"与"只是 DRDY/MCLK 有问题"。
+ *  返回 bit31..24=HAL返回, bit23..16=SPI->SR, bit15..8=读回字节, bit7..0=DRDY电平 */
+uint32_t AD7767_ProbeSpi(uint8_t ch, uint8_t addr, uint8_t *out);
 void AD7767_PowerDownAll(void);
 void AD7767_Sync(uint8_t ch);
 AD7767_Status_t AD7767_ReadRaw24(uint8_t ch, uint32_t *raw);

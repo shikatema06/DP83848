@@ -881,6 +881,40 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
     }
     resp_len = clamp_len(off, (int)sizeof(response));
   }
+  else if (strcmp(cmd, "spiprobe") == 0)
+  {
+    /* 裸 SPI 读状态寄存器(0x00), 完全不看 DRDY —— 用来把
+     * "芯片没活(没电/没接)" 与 "芯片活着但 DRDY/MCLK 有问题" 分开:
+     *   读回 0xFF/0x00 且恒不变  -> MISO 没被驱动, 芯片没电或没接
+     *   读回有意义的值            -> 芯片有电, 问题在 MCLK 或 DRDY 网络 */
+    uint8_t  ch;
+    int      off = 0;
+
+    off += snprintf(response + off, sizeof(response) - (size_t)off,
+                    "raw spi (ignore DRDY)  status reg 0x00\r\n");
+    for (ch = 0u; ch < 3u; ch++)
+    {
+      uint8_t  data = 0u;
+      uint32_t r    = AD7767_ProbeSpi(ch, 0x00u, &data);
+
+      if (r == 0xFFFFFFFFu)
+      {
+        off += snprintf(response + off, sizeof(response) - (size_t)off,
+                        "  CH%u : n/a\r\n", (unsigned)(ch + 1u));
+        continue;
+      }
+      off += snprintf(response + off, sizeof(response) - (size_t)off,
+                      "  CH%u : hal=%lu spi_sr=0x%02lX data=0x%02X drdy=%lu\r\n",
+                      (unsigned)(ch + 1u),
+                      (unsigned long)((r >> 24) & 0xFFu),
+                      (unsigned long)((r >> 16) & 0xFFu),
+                      (unsigned)((r >> 8) & 0xFFu),
+                      (unsigned long)(r & 1u));
+      if (off >= (int)sizeof(response) - 64)
+        break;
+    }
+    resp_len = clamp_len(off, (int)sizeof(response));
+  }
   else if (strcmp(cmd, "reinit") == 0)
   {
     /* 现场救急: 重新同步 AD7767(重打 SYNC) + 重配 HDC1010(I2C2 软复位)。

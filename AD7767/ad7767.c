@@ -215,6 +215,45 @@ void AD7767_Reinit(void)
     AD7767_DrdyIrqSetEnable(1u);
 }
 
+/**
+ * @brief 裸 SPI 读一个寄存器, **完全不看 DRDY**
+ * @note  诊断用: 用来把"器件没活(没电/没接)"和"器件活着但 DRDY/MCLK 有问题"分开。
+ *        AD7767 的 SPI 由 MCU 的 SCLK 驱动, 只要芯片有电就能读回状态寄存器,
+ *        与它是否在转换(有没有 MCLK)无关。
+ * @return bit31..24 = HAL 返回值, bit23..16 = SPI->SR, bit15..8 = 读回的字节,
+ *         bit7..0 = 该通道 DRDY 引脚当前电平(1=高/空闲)
+ */
+uint32_t AD7767_ProbeSpi(uint8_t ch, uint8_t addr, uint8_t *out)
+{
+    const AD7767_Device_t *dev;
+    uint8_t tx[2];
+    uint8_t rx[2];
+    HAL_StatusTypeDef st;
+    uint32_t sr;
+
+    if ((ch >= AD7767_CH_COUNT) || (s_dev[ch].spi == NULL))
+        return 0xFFFFFFFFu;
+
+    dev = &s_dev[ch];
+    tx[0] = addr;
+    tx[1] = 0x00u;
+    rx[0] = 0x00u;
+    rx[1] = 0x00u;
+
+    HAL_GPIO_WritePin(dev->cs_port, dev->cs_pin, GPIO_PIN_RESET);
+    st = HAL_SPI_TransmitReceive(dev->spi, tx, rx, 2u, 5u);
+    HAL_GPIO_WritePin(dev->cs_port, dev->cs_pin, GPIO_PIN_SET);
+
+    sr = (uint32_t)dev->spi->Instance->SR;
+
+    if (out != NULL)
+        *out = rx[1];
+
+    return ((uint32_t)st << 24) | ((sr & 0xFFu) << 16) |
+           ((uint32_t)rx[1] << 8) |
+           ((AD7767_DrdyIsLow(ch) != 0u) ? 0u : 1u);
+}
+
 
 /* -------------------------------------------------------------------------- */
 /*  读取                                                                       */
