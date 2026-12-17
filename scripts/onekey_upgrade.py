@@ -58,7 +58,11 @@ STREAM_FRAME_LENS = (738, 498)          # 识别顺序：先新后旧
 
 STREAM_HDR_LEN = 7
 STREAM_POINTS = 80
-STREAM_HEADER_MAGIC = b"\x02\x01\x25\x31\x32\x33\x34"
+STREAM_HEADER_MAGIC = b"\x02\x01\x25\x41\x42\x43\x44"   # v2.x: 02 01 25 41 42 43 44 ("ABCD")
+# v1.x 旧帧头 02 01 25 31 32 33 34。保留识别能力: 498B 老固件、以及本次升版前
+# 录下的原始字节流, 都还带着旧帧头, 不该因为升版就读不出来。
+STREAM_HEADER_MAGIC_LEGACY = b"\x02\x01\x25\x31\x32\x33\x34"
+STREAM_HEADERS = (STREAM_HEADER_MAGIC, STREAM_HEADER_MAGIC_LEGACY)
 STREAM_TAIL_MAGIC = b"\xAD\xDA\xDD\xAA"
 
 # 帧长 -> (每通道字节数, 每点字节数)
@@ -283,7 +287,7 @@ def sniff_frame_len(buf):
 
     判据：帧头 + 帧尾 + 8 位累加和，三者同时满足才算有效。
     返回 738/498；数据不足一帧或没有有效帧返回 None。"""
-    if len(buf) < STREAM_HDR_LEN or bytes(buf[0:STREAM_HDR_LEN]) != STREAM_HEADER_MAGIC:
+    if len(buf) < STREAM_HDR_LEN or bytes(buf[0:STREAM_HDR_LEN]) not in STREAM_HEADERS:
         return None
     for flen in STREAM_FRAME_LENS:
         if len(buf) < flen:
@@ -300,7 +304,7 @@ def parse_stream_frame(buf, frame_len=None):
     """解析一帧采集数据（自动识别 738B / 498B）。
 
     738B（v2.x, AD7767 24bit）:
-        [0:7]     帧头 02 01 25 31 32 33 34
+        [0:7]     帧头 02 01 25 41 42 43 44（2026-12-02 起；此前为 31 32 33 34，仍兼容）
         [7:727]   数据 720B = 3 通道 × 80 点 × 3B（大端 int24 补码）
         [727:729] 温度 int16 大端，0.01 °C（2026-10-27 起；之前恒 0）
         [729:731] 湿度 uint16 大端，0.01 %RH（同上；无效时写 7FFF / FFFF）
@@ -318,7 +322,7 @@ def parse_stream_frame(buf, frame_len=None):
             return None
     if frame_len not in STREAM_LAYOUT or len(buf) < frame_len:
         return None
-    if bytes(buf[0:STREAM_HDR_LEN]) != STREAM_HEADER_MAGIC:
+    if bytes(buf[0:STREAM_HDR_LEN]) not in STREAM_HEADERS:
         return None
     if bytes(buf[frame_len - 4:frame_len]) != STREAM_TAIL_MAGIC:
         return None

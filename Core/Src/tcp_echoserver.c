@@ -23,6 +23,7 @@
 #include "boot_request.h"
 #include "ad7767.h"
 #include "hdc1010.h"
+#include "hall_io.h"
 
 #if LWIP_TCP
 
@@ -84,12 +85,6 @@
 
 /* 健康监测参数 */
 #define HEALTH_RESP_LEN           26
-/* 下面两个只是"旧占位值"的存档 (25 °C / 50 %RH, **整数单位**), 不要再拿去填响应。
- * 2026-10-26 resp[8..11] 换成 HDC1010 真值;
- * 2026-10-27 起单位由"整数 °C / 整数 %RH"改为 **0.01 °C / 0.01 %RH**
- * (与 738B 帧尾 [727:731] 同刻度, 三个出数点统一), 见 CMD_HEALTH_CHECK 分支。 */
-#define HEALTH_TEMP_EXP           0X0019
-#define HEALTH_HUMI_EXP           0X0032
 
 /* -------------------------------------------------------------------------- */
 /*  W2 采集管道 -> 738 字节帧 (W3.1)                                           */
@@ -97,7 +92,7 @@
 #define SPI_SAMPLE_NUM           80    /* 每帧每通道 80 点 (1 ms/点) */
 #define SPI_CHAN_NUM             3     /* 3 路 AD7767 */
 
-#define PKT_HDR_LEN              7     /* 帧头: 0x02 0x01 0x25 0x31 0x32 0x33 0x34 */
+#define PKT_HDR_LEN              7     /* 帧头: 0x02 0x01 0x25 0x41 0x42 0x43 0x44 ("ABCD") */
 #define PKT_CH_BYTES             (SPI_SAMPLE_NUM * 3)                /* 每通道 240 B: 24bit 大端 */
 #define PKT_DATA_LEN             (PKT_CH_BYTES * SPI_CHAN_NUM)       /* 720 B */
 #define PKT_FRAME_LEN            (PKT_HDR_LEN + PKT_DATA_LEN + 11)   /* 7+720+2+2+2+1+4 = 738 */
@@ -134,6 +129,14 @@ static volatile uint16_t ch_rd[SPI_CHAN_NUM];
 static volatile uint32_t w2_point_cnt;         /* 累计写入点数, 仅用于断流探测 */
 static uint32_t          w2_last_cnt;
 static uint32_t          w2_last_cyc;
+
+/* ---- 单槽块值锁存 (2026-12-14) ----
+ * 中断里 24 点平均算完就把块值写进本通道的锁存位(新值覆盖旧值), 不再直接推 FIFO。
+ * TIM6 以固定 1ms 周期把锁存位搬进 ch_fifo —— 搬运节拍与 ADC 出块周期(0.75ms)解耦。
+ * 24 点@32kSPS=0.75ms < 1ms, 故约 25% 的平均结果会被下一个覆盖, 这是"锁存覆盖"口径的
+ * 预期代价(领导方案要求的可接受行为)。移位在写入本锁存位之前完成, 保持唯一出口。 */
+static volatile int32_t block_latch[SPI_CHAN_NUM];
+static volatile uint8_t w2_due;                /* TIM6 置 1, 主循环清 0 */
 
 static uint16_t spi_pkg_index;                  /* 包序号 (递增) */
 static uint8_t  health_check_index;             /* 健康监测序号 (递增) */ 
@@ -192,7 +195,7 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
 /* 帧校验 / 序列化工具 */
 static uint8_t  iap_data_check(uint8_t *data, uint16_t len);
 static void     put_be32(uint8_t *p, uint32_t v);
-/* W2 数据点入口: 由驱动在"1ms 块出块"时回调 (中断上下文) */
+/* W2 数据点入口: 由驱动每出一个块(当前 24 点)时回调 (中断上下文) */
 static void     w2_block_sink(uint8_t ch, int32_t point);
 
 
@@ -241,22 +244,20 @@ static char tcp_echoserver_active_slot(void)
   return (BOOT_SLOT_DECODE(w) == 1U) ? 'B' : 'A';  /* 槽 id: 0=A, 1=B */
 }
 
-/* ---- W2 采集管道(EXTI15_10 + TIM6)的总开关 ----------------------------------
+/* ---- W2 采集管道(三路 DRDY EXTI)的总开关 ------------------------------------
  * 命令路径(adc / 旧 0x05 流)要用同一组 SPI+CS, 必须先暂停 W2 管道, 否则同一次
  * DRDY 窗口会被读两遍 —— AD7767 一个窗口只能读一次, 第二次返回 0x000000。
  * 关中断再操作: 否则可能正好切在 ISR 中途, 关 NVIC 停不住已经在跑的 ISR。 */
 static void w2_pipeline_pause(void)
 {
   __disable_irq();
-  AD7767_DrdyIrqSetEnable(0U);      /* CH2/CH3 的 EXTI */
-  AD7767_Ch1TickStop();             /* CH1 的 TIM6 节拍 */
+  AD7767_DrdyIrqSetEnable(0U);      /* 三路 DRDY 的 EXTI 一起摘掉 */
   __enable_irq();
 }
 
 static void w2_pipeline_resume(void)
 {
   __disable_irq();
-  AD7767_Ch1TickStart();
   AD7767_DrdyIrqSetEnable(1U);
   __enable_irq();
 }
@@ -280,6 +281,9 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
     ch_wr[0] = 0U; ch_rd[0] = 0U;
     ch_wr[1] = 0U; ch_rd[1] = 0U;
     ch_wr[2] = 0U; ch_rd[2] = 0U;
+    /* 锁存位与节拍标志一并清零: 否则启流第一帧会取到停流前的旧块值 */
+    block_latch[0] = 0; block_latch[1] = 0; block_latch[2] = 0;
+    w2_due = 0U;
     __enable_irq();
 
     w2_point_cnt = 0U;
@@ -292,14 +296,17 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
     w2_frame_cnt = 0U;
   stream_ch3_miss = 0U;
 
-    /* 帧头是常量, 只填一次 */
+    /* 帧头是常量, 只填一次。
+     * 2026-12-02 协议升版: 后 4 字节由 "1234"(0x31..0x34) 改为 "ABCD"(0x41..0x44)。
+     * 目的: 与旧 16bit / 498B 帧彻底区分, 上位机粘包重同步时可据此判定协议版本,
+     *       不必先靠帧长猜。前 3 字节 02 01 25 保持不变。 */
     stream_frame[0] = 0x02;
     stream_frame[1] = 0x01;
     stream_frame[2] = 0x25;
-    stream_frame[3] = 0x31;
-    stream_frame[4] = 0x32;
-    stream_frame[5] = 0x33;
-    stream_frame[6] = 0x34;
+    stream_frame[3] = 0x41;
+    stream_frame[4] = 0x42;
+    stream_frame[5] = 0x43;
+    stream_frame[6] = 0x44;
 
     stream_enabled = 1;
 
@@ -347,13 +354,28 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
       net_config_format_active_ip(ip_str, sizeof(ip_str));
       resp_len = snprintf(resp, sizeof(resp),
         "Version %d.%d.%d, STM32F407 + DP83848 + AD7767\r\n"
-        "Output: %dbit (24bit >> %d)\r\n"
-        "Active IP: %s (idx %u)\r\n"
-        "Active slot: %c\r\n"
-        "HDC1010: %s @0x%02X\r\n",
-        FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH,
-        AD7767_STREAM_BITS, AD7767_STREAM_SHIFT,
-        ip_str, (unsigned)net_config_get_active_index(),
+      "Output: %dbit (24bit >> %d)\r\n"
+      "Timebase: %s / %s\r\n"
+      "Collect: %s\r\n"
+      "Active IP: %s (idx %u)\r\n"
+      "Active slot: %c\r\n"
+      "HDC1010: %s @0x%02X\r\n",
+      FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH,
+      AD7767_STREAM_BITS, AD7767_STREAM_SHIFT,
+      (AD7767_POWERED_CH_MASK == 1U) ? "1-DEV (CH2 only, SPI1/3 off)" :
+        (AD7767_POWERED_CH_MASK == 2U) ? "2-DEV (CH1+CH2, CH3 PD, SPI3 off)" :
+        (AD7767_POWERED_CH_MASK == 3U) ? "2-DEV (CH2+CH3, CH1 PD, SPI1 off)" :
+        (AD7767_POWERED_CH_MASK == 4U) ? "1-DEV (CH1 only, SPI2/3 off)" :
+        (AD7767_POWERED_CH_MASK == 5U) ? "1-DEV (CH3 only, SPI1/2 off)" :
+        "3-DEV (all powered)",
+      (AD7767_UNIFIED_TIMEBASE != 0U) ? "UNIFIED (CH2 master)" : "PER-CH (legacy)",
+      (AD7767_COLLECT_CH_MASK == 1U) ? "1-CH (CH2 only)" :
+        (AD7767_COLLECT_CH_MASK == 2U) ? "2-CH (CH1+CH2)" :
+        (AD7767_COLLECT_CH_MASK == 3U) ? "2-CH (CH2+CH3)" :
+        (AD7767_COLLECT_CH_MASK == 4U) ? "1-CH (CH1 only, CH2/3 converted but discarded)" :
+        (AD7767_COLLECT_CH_MASK == 5U) ? "1-CH (CH3 only)" :
+        "3-CH (all collected)",
+      ip_str, (unsigned)net_config_get_active_index(),
         tcp_echoserver_active_slot(),
         (hd.online != 0U) ? "online" : "OFFLINE",
         (unsigned)hd.addr);
@@ -482,7 +504,10 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
         es->streaming = 0;
         stream_enabled = 0;
         tcp_echoserver_stream_es = NULL;
-        HAL_TIM_Base_Stop_IT(&htim7);
+        /* 2026-11-02: 这里原来调 HAL_TIM_Base_Stop_IT(&htim7) —— 那是已废弃的
+         * 200 µs 采集路径的残留。TIM7 现被霍尔输入自检(hall_io)复用, 停它会让
+         * 'hall' 计数静默停摆(症状: 停过流/切过 IP 之后 hall 计数永不增加),
+         * 故删除。停数据流只需清 stream_enabled + 摘掉 es。 */
       }
 
       /* 真正的 restore(写Flash+切IP) 延后到 ACK 发完后执行,
@@ -520,7 +545,7 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
         es->streaming = 0;
         stream_enabled = 0;
         tcp_echoserver_stream_es = NULL;
-        HAL_TIM_Base_Stop_IT(&htim7);
+        /* 见 CMD_RESTORE_DEFAULT_IP 分支: TIM7 已交给霍尔自检, 不能再停 */
       }
 
       index = frame[3];
@@ -560,7 +585,7 @@ static struct pbuf *tcp_echoserver_handle_binary_cmd(uint8_t cmd, struct tcp_ech
         es->streaming = 0;
         stream_enabled = 0;
         tcp_echoserver_stream_es = NULL;
-        HAL_TIM_Base_Stop_IT(&htim7);
+        /* 见 CMD_RESTORE_DEFAULT_IP 分支: TIM7 已交给霍尔自检, 不能再停 */
       }
 
       /* 写 BOOT_REQUEST_UPGRADE 到 BOOT_REQUEST_ADDR (sector 3 末尾).
@@ -726,11 +751,13 @@ static uint8_t hist_pct(const uint32_t *h, uint8_t n, uint32_t total, uint32_t p
 static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t len)
 {
   char cmd[32];
-  /* 1280: 加了 hdc / hdcscan 两条命令后, help 的字面量总长已 ~690 字节,
-   * gcc 的最坏情况估算超过 768 -> -Wformat-truncation, 而且真的会截断帮助文本。
-   * (历史上 512 就踩过一次同样的坑, 当时提到 768。)
-   * 栈上多 512 字节: _estack 在 RAM 顶端, 余量充足 (_Min_Stack_Size 只是下限校验)。 */
-  char response[1280];
+  char arg[16];       /* 第二 token (hall on / hall pull up ...) */
+  char arg2[8];       /* 第三 token (hall pull up|down|none) */
+  /* 1536: 加了 hdc / hdcscan 两条命令后 help 已 ~690 字节, 再加 hall 两行后
+   * gcc 的最坏情况估算会超过 1280 -> -Wformat-truncation, 而且真的会截断帮助文本
+   * (历史上 512 / 768 都踩过同样的坑)。
+   * 栈上多 256 字节: _estack 在 RAM 顶端, 余量充足 (_Min_Stack_Size 只是下限校验)。 */
+  char response[1536];
   int resp_len;
   uint16_t i, j;
 
@@ -751,6 +778,43 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
   for (i = 0; cmd[i]; i++)
     cmd[i] = (char)tolower((unsigned char)cmd[i]);
 
+  /* --- 第二 / 第三 token (可选参数, 供 hall 这类带子命令的命令使用) ---
+   * data 不保证以 NUL 结尾, 所以全程用 len 做边界;
+   * 也不做原地 strtok (data 是调用方的 pbuf 内容, 不该被改写)。
+   * 解析失败时 arg/arg2 为空串, 由各命令自行给出用法提示。 */
+  memset(arg, 0, sizeof(arg));
+  memset(arg2, 0, sizeof(arg2));
+  {
+    uint16_t p = 0;
+
+    /* 跳过第一个 token */
+    while (p < len && data[p] != '\0' && data[p] != '\r' && data[p] != '\n' && data[p] != ' ')
+      p++;
+
+    for (uint8_t pass = 0; pass < 2; pass++)
+    {
+      char    *dst = (pass == 0) ? arg : arg2;
+      uint16_t cap = (pass == 0) ? (uint16_t)sizeof(arg) : (uint16_t)sizeof(arg2);
+      uint16_t n   = 0;
+
+      while (p < len && (data[p] == ' ' || data[p] == '\t'))
+        p++;
+
+      while (p < len && n < (uint16_t)(cap - 1u))
+      {
+        char c = data[p];
+        if (c == '\0' || c == '\r' || c == '\n' || c == ' ' || c == '\t')
+          break;
+        dst[n++] = (char)tolower((unsigned char)c);
+        p++;
+      }
+      dst[n] = '\0';
+
+      if (n == 0 && pass == 0)
+        break;      /* 没有第二 token, 第三也就不必解析 */
+    }
+  }
+
   /* --- 命令匹配 --- */
   if (strcmp(cmd, "help") == 0 || strcmp(cmd, "?") == 0)
   {
@@ -768,6 +832,8 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
       "  dwt      - DWT cycle counter self-test (W2 debug)\r\n"
       "  hdc      - HDC1010 temp/humidity (I2C2 @0x40)\r\n"
       "  hdcscan  - I2C scan 0x40..0x44 (wiring check)\r\n"
+      "  hall     - Hall input(PF15) check: level/edges/duty, read-only\r\n"
+      "  hall on|off|reset|pull up|down|none - hall sampling control\r\n"
       "  reinit   - re-SYNC AD7767 + re-init HDC1010 (recover)\r\n"
       "  help/?   - This help\r\n"
       "  <other>  - Echo back\r\n"
@@ -804,10 +870,26 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
       "TCP Echo Server v%d.%d.%d\r\n"
       "STM32F407 + DP83848 + LwIP + AD7767x3, stream 738B\r\n"
       "Output: %dbit (24bit >> %d)\r\n"
+      "Timebase: %s / %s\r\n"
+      "Collect: %s\r\n"
+      "Hall: MCU_IN1=PF15 in only (U38 <- J11 IN_FROM_Huoer)\r\n"
       "Active slot: %c\r\n"
       "HDC1010: %s @0x%02X (age %lums, err %lu)\r\n",
       FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH,
       AD7767_STREAM_BITS, AD7767_STREAM_SHIFT,
+      (AD7767_POWERED_CH_MASK == 1U) ? "1-DEV (CH2 only, SPI1/3 off)" :
+        (AD7767_POWERED_CH_MASK == 2U) ? "2-DEV (CH1+CH2, CH3 PD, SPI3 off)" :
+        (AD7767_POWERED_CH_MASK == 3U) ? "2-DEV (CH2+CH3, CH1 PD, SPI1 off)" :
+        (AD7767_POWERED_CH_MASK == 4U) ? "1-DEV (CH1 only, SPI2/3 off)" :
+        (AD7767_POWERED_CH_MASK == 5U) ? "1-DEV (CH3 only, SPI1/2 off)" :
+        "3-DEV (all powered)",
+      (AD7767_UNIFIED_TIMEBASE != 0U) ? "UNIFIED (CH2 master)" : "PER-CH (legacy)",
+      (AD7767_COLLECT_CH_MASK == 1U) ? "1-CH (CH2 only)" :
+        (AD7767_COLLECT_CH_MASK == 2U) ? "2-CH (CH1+CH2)" :
+        (AD7767_COLLECT_CH_MASK == 3U) ? "2-CH (CH2+CH3)" :
+        (AD7767_COLLECT_CH_MASK == 4U) ? "1-CH (CH1 only, CH2/3 converted but discarded)" :
+        (AD7767_COLLECT_CH_MASK == 5U) ? "1-CH (CH3 only)" :
+        "3-CH (all collected)",
       tcp_echoserver_active_slot(),
       (hd.online != 0U) ? "online" : "OFFLINE",
       (unsigned)hd.addr, (unsigned long)hd.age_ms, (unsigned long)hd.err_cnt);
@@ -880,6 +962,143 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
                       "  (no ACK: not fitted, or SDA/SCL not wired)\r\n");
     }
     resp_len = clamp_len(off, (int)sizeof(response));
+  }
+  else if (strcmp(cmd, "hall") == 0)
+  {
+    /* ---- 霍尔输入端 (MCU_IN1 = PF15) 只读自检 (2026-11-02) ----
+     * 只读: 本命令不驱动 MCU_OUT1/PG0 —— 输出侧本轮不验证, 不能误动现场设备。
+     * 采样: TIM7 5 kHz 轮询 (EXTI15 已被 PG15=DRDY_AD7767_1 占用, 不能开 EXTI)。
+     * 第一次调用自动启动采样 (幂等) -> 生产路径零侵入。
+     *
+     * 用法:
+     *   hall                    报告电平/沿计数/脉宽/抖动/静默时长
+     *   hall on|off             启停采样 (off 保留计数)
+     *   hall reset              清计数并把窗口起点重置为当前时刻
+     *   hall pull up|down|none  临时改 PF15 内部上下拉 (排查光耦输出类型冲突)
+     */
+    if (strcmp(arg, "on") == 0)
+    {
+      HALL_IO_Start();
+      resp_len = clamp_len(snprintf(response, sizeof(response),
+        "hall: sampling ON (TIM7 5kHz, 200us/tick)\r\n"), (int)sizeof(response));
+    }
+    else if (strcmp(arg, "off") == 0)
+    {
+      HALL_IO_Stop();
+      resp_len = clamp_len(snprintf(response, sizeof(response),
+        "hall: sampling OFF (counters kept; use 'hall reset' to clear)\r\n"),
+        (int)sizeof(response));
+    }
+    else if (strcmp(arg, "reset") == 0)
+    {
+      HALL_IO_Reset();
+      resp_len = clamp_len(snprintf(response, sizeof(response),
+        "hall: counters cleared, window restarted\r\n"
+        "  now do ONE action on the hall sensor, then send 'hall' again\r\n"),
+        (int)sizeof(response));
+    }
+    else if (strcmp(arg, "pull") == 0)
+    {
+      uint8_t     mode = HALL_PULL_NONE;
+      const char *name = NULL;
+
+      if (strcmp(arg2, "up") == 0)
+      {
+        mode = HALL_PULL_UP;
+        name = "PULLUP";
+      }
+      else if (strcmp(arg2, "down") == 0)
+      {
+        mode = HALL_PULL_DOWN;
+        name = "PULLDOWN";
+      }
+      else if (strcmp(arg2, "none") == 0)
+      {
+        mode = HALL_PULL_NONE;
+        name = "NONE";
+      }
+      else
+      {
+        name = NULL;
+      }
+
+      if (name == NULL)
+      {
+        resp_len = clamp_len(snprintf(response, sizeof(response),
+          "usage: hall pull up|down|none\r\n"), (int)sizeof(response));
+      }
+      else
+      {
+        HALL_IO_SetPull(mode);
+        resp_len = clamp_len(snprintf(response, sizeof(response),
+          "hall: PF15 internal pull = %s (level now %u)\r\n"
+          "  note: internal pull is ~40k, it cannot override an actively driven node\r\n",
+          name, (unsigned)((GPIOF->IDR & MCU_IN1_Pin) ? 1u : 0u)),
+          (int)sizeof(response));
+      }
+    }
+    else if (arg[0] != '\0')
+    {
+      resp_len = clamp_len(snprintf(response, sizeof(response),
+        "usage: hall [on|off|reset|pull up|down|none]\r\n"), (int)sizeof(response));
+    }
+    else
+    {
+      HALL_Stats_t st;
+      const char  *verdict;
+      uint32_t     duty_i;
+      uint32_t     duty_f;
+
+      HALL_IO_Start();          /* 幂等: 首次读就自动开启采样 */
+      HALL_IO_GetStats(&st);
+
+      duty_i = st.hi_permille / 10u;
+      duty_f = st.hi_permille % 10u;
+
+      /* 判读措辞: 只描述观测到的事实, 不替用户下"极性对不对"的结论 ——
+       * U38 是高有效还是低有效必须由现场实测判定 (图纸文本提取不可靠)。 */
+      if (st.edges == 0u)
+      {
+        verdict = "  verdict : NO EDGE yet (level static). Do ONE action, then read again\r\n";
+      }
+      else if (st.bounce != 0u)
+      {
+        verdict = "  verdict : NOISY (adjacent edges <20ms). Check wiring / add RC filter\r\n";
+      }
+      else if (st.steady_ms > 1000u)
+      {
+        verdict = "  verdict : STEADY after last edge (normal for a limit switch)\r\n";
+      }
+      else
+      {
+        verdict = "  verdict : ACTIVE (edge within 1s)\r\n";
+      }
+
+      resp_len = clamp_len(snprintf(response, sizeof(response),
+        "Hall input  MCU_IN1=PF15  <- U38(ACPL-217) <- J11 IN_FROM_Huoer\r\n"
+        "  sampling: %s   tick=%lu (5kHz)   win=%lums   steady=%lums\r\n"
+        "  level   : %u   last edge: %s\r\n"
+        "  edges   : %lu  (rise %lu / fall %lu)   bounce(<20ms)=%lu\r\n"
+        "  hi / lo : %lums / %lums   (min %lu / %lu   max %lu / %lu)\r\n"
+        "  gap     : min %lums   max %lums   duty %lu.%lu%%\r\n"
+        "%s",
+        (st.running != 0u) ? "RUN" : "STOP",
+        (unsigned long)st.tick_cnt,
+        (unsigned long)st.win_ms, (unsigned long)st.steady_ms,
+        (unsigned)st.level,
+        (st.have_edge == 0u) ? "(none yet)"
+                             : ((st.last_rise != 0u) ? "RISE" : "FALL"),
+        (unsigned long)st.edges,
+        (unsigned long)st.rise, (unsigned long)st.fall,
+        (unsigned long)st.bounce,
+        (unsigned long)st.hi_ms, (unsigned long)st.lo_ms,
+        (unsigned long)st.hi_min_ms, (unsigned long)st.lo_min_ms,
+        (unsigned long)st.hi_max_ms, (unsigned long)st.lo_max_ms,
+        (unsigned long)st.gap_min_ms, (unsigned long)st.gap_max_ms,
+        (unsigned long)duty_i, (unsigned long)duty_f,
+        verdict),
+        (int)sizeof(response));
+    }
   }
   else if (strcmp(cmd, "spiprobe") == 0)
   {
@@ -1211,7 +1430,7 @@ static struct pbuf *tcp_echoserver_handle_text_cmd(const char *data, uint16_t le
         {
           int n = snprintf(response + used, sizeof(response) - (size_t)used,
             "late=%lu/%lu/%lu ready=%lu/%lu/%lu to=%lu/%lu/%lu\r\n"
-            "expect dur=168000cyc(1ms); CH1 skip~1.6%% late~7%%\r\n",
+            "expect dur=126000cyc(0.75ms, 24pt); CH1 skip~1.6%% late~7%%\r\n",
             (unsigned long)p[0]->late, (unsigned long)p[1]->late, (unsigned long)p[2]->late,
             (unsigned long)p[0]->err_ready, (unsigned long)p[1]->err_ready, (unsigned long)p[2]->err_ready,
             (unsigned long)p[0]->err_timeout, (unsigned long)p[1]->err_timeout, (unsigned long)p[2]->err_timeout);
@@ -1436,44 +1655,68 @@ static uint8_t iap_data_check(uint8_t *data, uint16_t len)
 }
 
 /**
-  * @brief  W2 数据点入口: 驱动每出一个 1ms 块就调一次 (中断上下文!)
+  * @brief  W2 块值入口: 驱动每出一个块(当前 24 点)就调一次 (中断上下文!)
   * @param  ch    0..2
   * @param  point 该块的平均码值 (已符号扩展的 24bit, 范围 ±2^23)
-  * @note   只做"写 3 字节 + 下标自增"两件事:
-  *         帧头/帧尾/CRC 全部留给主循环, 所以永远不会发出半新半旧的帧。
-  *         缓冲区满了(idx 到 80)就丢掉多余的点 —— 丢点比让 ISR 覆盖旧帧安全,
-  *         而且主循环 80ms 内一定会来清 idx。
+  * @note   2026-12-14 改造: 本函数不再直接推 FIFO, 只把移位后的块值写进该通道
+  *         的单槽锁存位(新值覆盖旧值)。真正入队由 TIM6 的 w2_timer_tick() 以
+  *         固定 1ms 周期完成 —— 组包节拍由 MCU 定时器控制, 与出块时刻解耦。
+  *         2026-12-15: 非收集通道(AD7767_COLLECT_CH_MASK)在这里被挡掉 —— 该路
+  *         DRDY/SPI/平均照常跑, 只是结果不进锁定链路, 帧内填 0。
   */
 static void w2_block_sink(uint8_t ch, int32_t point)
 {
-  uint32_t u;
-  uint16_t w;
-  uint8_t *slot;
-
   if ((stream_enabled == 0U) || (ch >= SPI_CHAN_NUM))
     return;
 
-  w = ch_wr[ch];
-  if ((uint16_t)(w - ch_rd[ch]) >= CH_FIFO_PTS)
-    return;                       /* 队列满(主循环太久没取): 丢点, 但不覆盖未发数据 */
+  /* 收集档位过滤: 三片都转换, 但只把"被收集"通道的块值送到下游。
+   * 放在移位之前 —— 非收集通道连锁存位都不更新(保持 0), 组帧时自然填 0。 */
+  if (!AD7767_CH_COLLECT(ch))
+    return;
 
   /* 输出位宽: 19bit 模式把 24bit 块值右移 5 位 (旧系统兼容刻度)。
-   * 这是整条采样链路的唯一出口 —— 所有点都必须经过这里, 所以改一处就全局生效,
-   * 不会漏掉某条支路。放在"写 3 字节"之前, 后面的打包逻辑一行都不用动:
-   * 移位后的值仍按 int24 大端写 3 字节, 高 5 位是符号扩展, 上位机解析
-   * 逻辑完全不变, CSV 里存的就是 19bit 整数。 */
-  point = AD7767_ApplyStreamBits(point);
+   * 仍是整条采样链路唯一的移位出口 —— 从入队前移到入锁存位前, 语义不变:
+   * 所有点都经过这里, 后面的打包逻辑一行都不用动。 */
+  block_latch[ch] = AD7767_ApplyStreamBits(point);
+}
 
-  /* 24bit 大端: int32 的补码低 3 字节即为该值, 直接取位即可 (不需再转无符号运算) */
-  u    = (uint32_t)point;
-  slot = ch_fifo[ch][(uint16_t)(w % CH_FIFO_PTS)];
+/**
+  * @brief  TIM6 1ms 中断调用: 把三路锁存位搬进 ch_fifo 并置发送标志
+  * @note   只做内存搬运, 不碰 SPI、不调 lwIP (NO_SYS=1, tcp_write 必须留主循环)。
+  *         搬运节拍固定 1ms, 与 ADC 出块周期(0.75ms)不同源也不需要对齐 —— 取的是
+  *         RAM 里已算好的块值。队列满则丢该点, 不覆盖未发数据。
+  */
+void w2_timer_tick(void)
+{
+  uint8_t  c;
+  uint16_t w;
+  uint32_t u;
+  uint8_t *slot;
 
-  slot[0] = (uint8_t)(u >> 16);
-  slot[1] = (uint8_t)(u >> 8);
-  slot[2] = (uint8_t)(u);
+  if (stream_enabled == 0U)
+    return;
 
-  ch_wr[ch] = (uint16_t)(w + 1U);
-  w2_point_cnt++;
+  for (c = 0; c < SPI_CHAN_NUM; c++)
+  {
+#if (AD7767_POWERED_CH_MASK != 0)
+    if (!AD7767_CH_POWERED(c))     /* 掉电通道没有新块, 不搬运(组帧时照样填 0) */
+      continue;
+#endif
+    w = ch_wr[c];
+    if ((uint16_t)(w - ch_rd[c]) >= CH_FIFO_PTS)
+      continue;                    /* 队列满: 丢该点, 不覆盖未发数据 */
+
+    /* 24bit 大端: int32 补码低 3 字节。移位已在 sink 里做过, 这里只搬运。 */
+    u    = (uint32_t)block_latch[c];
+    slot = ch_fifo[c][(uint16_t)(w % CH_FIFO_PTS)];
+    slot[0] = (uint8_t)(u >> 16);
+    slot[1] = (uint8_t)(u >> 8);
+    slot[2] = (uint8_t)(u);
+
+    ch_wr[c] = (uint16_t)(w + 1U);
+    w2_point_cnt++;
+  }
+  w2_due = 1U;                     /* 通知主循环: 本轮有新点, 可以尝试组帧 */
 }
 
 
@@ -1498,6 +1741,13 @@ void tcp_echoserver_spi_stream_poll(void)
 
   if (stream_enabled == 0U)
     return;
+
+  /* ---- TIM6 节拍门控 (2026-12-14) ----
+   * 只有 TIM6 搬过一次锁存位(w2_due=1)才尝试组帧。这样组包节奏由 MCU 定时器
+   * 统一控制, 与 ADC 出块时刻解耦。无 due 时本轮直接返回, 不对 ch_fifo 做任何操作。 */
+  if (w2_due == 0U)
+    return;
+  w2_due = 0U;
 
   /* ---- 断流保护: 任一路 100 ms 没新点 -> 告警, 且不发半帧 ---- */
   now = AD7767_NowCycles();
@@ -1524,11 +1774,21 @@ void tcp_echoserver_spi_stream_poll(void)
   {
     uint16_t avail = (uint16_t)(ch_wr[c] - ch_rd[c]);
 
-    if (c == 2U)
+    if ((c == 2U) && (AD7767_POWERED_CH_MASK != 5U))
     {
       ch3_ok = (avail >= SPI_SAMPLE_NUM) ? 1U : 0U;   /* 可选通道, 不阻塞发帧 */
       continue;
     }
+    /* mask=5 (只 CH3): CH3 是唯一数据源, 不再走"可选"分支, 落到下面按
+     * 必须通道检查; 齐不齐由 all_full 决定, 不齐就整帧不发。 */
+#if (AD7767_POWERED_CH_MASK != 0)
+    /* 掉电器件实验: 未唤醒的器件没有数据, 不参与 all_full。
+     * 统一走 AD7767_CH_POWERED 宏, 各档位 (mask=1/2/3) 自动适配。 */
+    if (!AD7767_CH_POWERED(c))
+    {
+      continue;
+    }
+#endif
 
     if (avail < SPI_SAMPLE_NUM)
     {
@@ -1539,7 +1799,13 @@ void tcp_echoserver_spi_stream_poll(void)
   if (all_full == 0U)
     return;
 
-  if (ch3_ok == 0U)
+#if (AD7767_POWERED_CH_MASK == 5U)
+  /* 只 CH3: 上面已通过 all_full 检查, CH3 不是可选通道, 要按"有数据"处理;
+   * 否则下面的填充分支会把它整段写成 0, 读指针也不会推进。 */
+  ch3_ok = 1U;
+#endif
+
+  if ((ch3_ok == 0U) && AD7767_CH_POWERED(AD7767_CH3))
   {
     stream_ch3_miss++;      /* 可观测: 有多少帧是在 CH3 缺数据的情况下发出的 */
   }
@@ -1567,7 +1833,10 @@ void tcp_echoserver_spi_stream_poll(void)
     {
       uint16_t o = (uint16_t)(PKT_HDR_LEN + (uint16_t)c * PKT_CH_BYTES + i * 3U);
 
-      if ((c == 2U) && (ch3_ok == 0U))
+      /* 掉电器件实验(mask!=0): 未唤醒通道整段填 0。CH3 唤醒但不足 80 点也填 0
+       * (不沿用上一帧旧值, 那会造出看似正常实为历史值的假数据点)。
+       * 统一走 AD7767_CH_POWERED 判断, mask=0 时宏恒真, 只剩 ch3_ok 逻辑。 */
+      if (!AD7767_CH_POWERED(c) || ((c == 2U) && (ch3_ok == 0U)))
       {
         tx[o + 0U] = 0x00U;
         tx[o + 1U] = 0x00U;
@@ -1664,6 +1933,24 @@ void tcp_echoserver_init(void)
 {
   /* W2 管道 -> 帧缓冲: 注册"块到达"回调 (由 AD7767 驱动在出块时调用) */
   AD7767_SetBlockSink(w2_block_sink);
+
+  /* ---- TIM6: 1ms 搬运节拍 (2026-12-14) ----
+   * 全裸寄存器配置, 不进 .ioc (交接说明 §5.21: CubeMX 不认手加的 TIM6 键,
+   * GENERATE 会删掉用户代码)。APB1 定时器时钟 84MHz:
+   *   PSC=83, ARR=999 -> 84MHz/84/1000 = 1kHz = 1ms。
+   * 初始化顺序按 §5.22: CR1=URS(保持停止) -> PSC/ARR -> EGR=UG -> SR=0 -> DIER=UIE
+   *   -> NVIC(优先级 2, 低于 DRDY 的 1) -> CEN 启动。SR=0 必须在开中断前, 否则
+   *   一开中断就白进一次。 */
+  __HAL_RCC_TIM6_CLK_ENABLE();
+  TIM6->CR1  = TIM_CR1_URS;        /* 保持停止, 只由更新事件置标志 */
+  TIM6->PSC  = 83U;
+  TIM6->ARR  = 999U;
+  TIM6->EGR  = TIM_EGR_UG;         /* 装载 PSC/ARR */
+  TIM6->SR   = 0U;                 /* 清挂起, 防止开中断瞬间白进一次 */
+  TIM6->DIER = TIM_DIER_UIE;
+  HAL_NVIC_SetPriority(TIM6_DAC_IRQn, 2U, 0U);
+  HAL_NVIC_EnableIRQ(TIM6_DAC_IRQn);
+  TIM6->CR1 |= TIM_CR1_CEN;        /* 启动 */
 
   tcp_echoserver_pcb = tcp_new();
 

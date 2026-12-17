@@ -31,6 +31,7 @@
 #include "net_config.h"
 #include "ad7767.h"
 #include "hdc1010.h"
+#include "hall_io.h"
 
 #include "i2c.h"
 /* USER CODE END Includes */
@@ -127,6 +128,12 @@ int main(void)
   (void)HDC1010_Init();
 
   AD7767_DwtInit();
+
+  /* 霍尔输入端自检: 只把 TIM7 抢占优先级降到 2 并清状态, **不启动采样** ——
+   * 采样要等 'hall' 命令首次调用才开, 生产路径零侵入。
+   * 必须放在 MX_TIM7_Init() 之后: 那里 CubeMX 会把优先级设成 1, 我们覆盖它。 */
+  HALL_IO_Init();
+
   tcp_echoserver_init();          /* 先注册块回调, 再唤醒器件, 免得开局的点被丢掉 */
 
   /* 开机即唤醒三片 AD7767 (SYNC/PD 复位 + 等 tSETTLING, 约 15ms 阻塞)。
@@ -138,16 +145,12 @@ int main(void)
   AD7767_InitAll();
   AD7767_DrdyIrqSetEnable(1U);
 
-  /* 三路读现在全部由各自器件的 DRDY 下降沿触发 (2026-10-21 起):
-   *   CH1 = PG15 -> EXTI15  ┐ 同在 EXTI15_10 向量
-   *   CH2 = PH12 -> EXTI12  ┘
-   *   CH3 = PE8  -> EXTI8     在 EXTI9_5 向量
-   * 两个向量的抢占优先级都是 1 -> 同级不嵌套 -> 三路读天然串行, 不会重入 SPI。
-   *
-   * 下面这次调用在 EXTI 方案里是"空操作且会主动关掉 TIM6" (见 ad7767.c 里
-   * AD7767_CH1_USE_EXTI 的说明)。保留它是为了: ① 回退到 TIM6 方案时无需改本文件;
-   * ② 让 tcp_echoserver 的 w2_pipeline_pause/resume 调用点语义保持不变。 */
-  AD7767_Ch1TickStart();
+  /* 三路读全部由各自器件的 DRDY 下降沿触发 (2026-12-03 定案):
+   *   CH1 = PG10 -> EXTI10  ┐
+   *   CH2 = PH12 -> EXTI12  ├ 三路同在一个 EXTI15_10 向量,
+   *   CH3 = PA15 -> EXTI15  ┘ 抢占优先级 1, 同级不嵌套 -> 串行处理, 不会重入 SPI。
+   * 引脚模式(IT_FALLING + PULLUP)与 SYSCFG 映射全部由 CubeMX 生成的 gpio.c 负责,
+   * 这里不需要任何额外操作。 */
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -237,8 +240,14 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     HAL_IncTick();
   }
   /* USER CODE BEGIN Callback 1 */
-  /* TIM7 的旧 200us 采集已被 W2 管道取代 (Step 7), 不再从这里取数。
-   * TIM7 本身仍由 CubeMX 配置着, 但没有启动, 留着不影响任何东西。 */
+  /* TIM7 的旧 200us 采集已被 W2 管道取代 (Step 7), 不再从这里取数;
+   * 但 2026-11-02 起 TIM7 (5 kHz) 被霍尔输入端自检复用: 由 'hall' 命令
+   * 惰性启动, 每次更新中断只做一次 GPIOF->IDR 位测试 + 计数 (约 1~2 µs)。
+   * TIM7 抢占优先级在 HALL_IO_Init() 里降到 2, 不会拖慢优先级 1 的 DRDY 中断。 */
+  if (htim->Instance == TIM7)
+  {
+    HALL_IO_TickIsr();
+  }
   /* USER CODE END Callback 1 */
 }
 

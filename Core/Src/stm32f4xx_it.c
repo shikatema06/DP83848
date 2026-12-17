@@ -22,6 +22,7 @@
 #include "stm32f4xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "tcp_echoserver.h"   /* w2_timer_tick (TIM6 1ms 搬运) */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -202,20 +203,6 @@ void SysTick_Handler(void)
 /******************************************************************************/
 
 /**
-  * @brief This function handles EXTI line[9:5] interrupts.
-  */
-void EXTI9_5_IRQHandler(void)
-{
-  /* USER CODE BEGIN EXTI9_5_IRQn 0 */
-
-  /* USER CODE END EXTI9_5_IRQn 0 */
-  HAL_GPIO_EXTI_IRQHandler(DRDY_AD7767_3_Pin);
-  /* USER CODE BEGIN EXTI9_5_IRQn 1 */
-
-  /* USER CODE END EXTI9_5_IRQn 1 */
-}
-
-/**
   * @brief This function handles TIM4 global interrupt.
   */
 void TIM4_IRQHandler(void)
@@ -251,8 +238,9 @@ void EXTI15_10_IRQHandler(void)
   /* USER CODE BEGIN EXTI15_10_IRQn 0 */
 
   /* USER CODE END EXTI15_10_IRQn 0 */
-  HAL_GPIO_EXTI_IRQHandler(DRDY_AD7767_2_Pin);
   HAL_GPIO_EXTI_IRQHandler(DRDY_AD7767_1_Pin);
+  HAL_GPIO_EXTI_IRQHandler(DRDY_AD7767_2_Pin);
+  HAL_GPIO_EXTI_IRQHandler(DRDY_AD7767_3_Pin);
   /* USER CODE BEGIN EXTI15_10_IRQn 1 */
 
   /* USER CODE END EXTI15_10_IRQn 1 */
@@ -273,5 +261,21 @@ void TIM7_IRQHandler(void)
 }
 
 /* USER CODE BEGIN 1 */
+
+/**
+  * @brief  TIM6 1ms 节拍: 把三路块值锁存位搬进 ch_fifo (2026-12-14)
+  * @note   本向量 TIM6_DAC_IRQn 与 DAC 共用, 本工程未用 DAC。
+  *         CubeMX 未生成此 handler(全裸寄存器配置, 不进 .ioc), 这里是唯一的强符号,
+  *         覆盖启动文件里的 weak 默认。优先级 2, 不打断优先级 1 的 DRDY 中断。
+  *         只做内存搬运(w2_timer_tick), 不碰 SPI、不调 lwIP。
+  */
+void TIM6_DAC_IRQHandler(void)
+{
+  if ((TIM6->SR & TIM_SR_UIF) != 0U)
+  {
+    TIM6->SR = 0U;               /* 读标志后清; 不清除会连续进中断 */
+    w2_timer_tick();
+  }
+}
 
 /* USER CODE END 1 */

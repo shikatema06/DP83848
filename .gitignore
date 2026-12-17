@@ -14,4 +14,14 @@ backup_*/
 tools/tcp_capture/logs/
 tools/tcp_capture/status.json
 
+# 本地实验备份 / 构建标志 / 录波数据 / 打包产物（不入库）
+_backup_2026*/
+flags*.bin
+hall_edges*.csv
+scripts/hall_edges_*.csv
+tools/noise_*.csv
+tools/stability_2026*/
+tools/dist/
+releases/*/bin/
+
 !.settings

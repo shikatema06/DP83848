@@ -104,7 +104,8 @@ def run_cli(cli: str, args: list, dry_run: bool) -> None:
     if dry_run:
         return
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+                              encoding="utf-8", errors="replace")
     except FileNotFoundError:
         sys.exit(f"[FAIL] 找不到 {cli}，请安装 STM32CubeProgrammer 并加入 PATH，或用 --cli 指定路径")
     except subprocess.TimeoutExpired:
@@ -122,7 +123,8 @@ def run_cli(cli: str, args: list, dry_run: bool) -> None:
 def check_cli(cli: str) -> None:
     """确认 STM32_Programmer_CLI 可用。"""
     try:
-        proc = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=30)
+        proc = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=30,
+                              encoding="utf-8", errors="replace")
         if proc.returncode != 0 and "STM32_Programmer_CLI" not in (proc.stdout + proc.stderr):
             sys.exit(f"[FAIL] {cli} 执行异常（exit={proc.returncode}）")
     except FileNotFoundError:

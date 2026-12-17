@@ -20,7 +20,7 @@ static const AD7767_Device_t s_dev[AD7767_CH_COUNT] =
 {
     [AD7767_CH1] = { &hspi1, GPIOB, SPI1_NSS_Pin, GPIOG, DRDY_AD7767_1_Pin, GPIOB, SYNC_PD_AD7767_1_Pin },
     [AD7767_CH2] = { &hspi2, GPIOD, SPI2_NSS_Pin, GPIOH, DRDY_AD7767_2_Pin, GPIOD, SYNC_PD_AD7767_2_Pin },
-    [AD7767_CH3] = { &hspi3, GPIOD, SPI3_NSS_Pin, GPIOE, DRDY_AD7767_3_Pin, GPIOD, SYNC_PD_AD7767_3_Pin },
+    [AD7767_CH3] = { &hspi3, GPIOD, SPI3_NSS_Pin, DRDY_AD7767_3_GPIO_Port, DRDY_AD7767_3_Pin, GPIOD, SYNC_PD_AD7767_3_Pin },
 };
 
 /* 编译期校验: 实例表项数必须与通道数一致 (漏写元素会被零初始化成 NULL, 静默出错) */
@@ -41,8 +41,8 @@ _Static_assert(DRDY_AD7767_1_Pin != DRDY_AD7767_2_Pin,
 /* -------------------------------------------------------------------------- */
 /*  W2 运行时状态                                                              */
 /* -------------------------------------------------------------------------- */
-/* 单写者原则: s_ch[] 只由中断路径(EXTI15_10 / EXTI9_5, 回退模式下是 TIM6)写,
- * 命令路径只读。两个 EXTI 向量的抢占优先级同为 1 -> 互相不能嵌套 -> 自增不会丢更新,
+/* 单写者原则: s_ch[] 只由中断路径(EXTI15_10, 三路 DRDY 同在一条向量)写,
+ * 命令路径只读。同一向量内的三路不会互相嵌套 -> 自增不会丢更新,
  * 所以这里不需要任何临界区。Step 5 起 acc/cnt/block 也在同一路径更新。 */
 static AD7767_Ch_t s_ch[AD7767_CH_COUNT];
 
@@ -57,19 +57,11 @@ static volatile uint8_t s_armed;
  * s_sync 只由 PH12 的 EXTI 回调写、命令路径只读 -> 单写者, 不需要临界区。 */
 static AD7767_SyncDiag_t  s_sync;
 static volatile uint8_t   s_sync_running;
-/* CH3 的 DRDY 硬件实际仍在 PA15 (PE8 未飞线), 所以这里不能复用
- * DRDY_AD7767_3_* 宏(那是 PE8)。飞线后调 AD7767_SyncSetCh3Pin() 即可。 */
-static GPIO_TypeDef      *s_sync_ch3_port = GPIOA;
-static uint16_t           s_sync_ch3_pin  = GPIO_PIN_15;
+/* CH3 的诊断引脚: 直接跟随 main.h 的宏(PA15)。 */
+static GPIO_TypeDef      *s_sync_ch3_port = DRDY_AD7767_3_GPIO_Port;
+static uint16_t           s_sync_ch3_pin  = DRDY_AD7767_3_Pin;
 
 static void sync_sample_isr(void);
-
-/* ---- 方案 C: CH3 由 CH1 的中断顺带读 (见 ad7767.h 的 AD7767_CH3_SHARED_TRIGGER) ----
- * s_drdy_ovr_* 把"DRDY 电平检查"改指到另一个引脚:
- * CH3 的硬件 DRDY 在 PA15, 而 s_dev[CH3] 里登记的是 PE8(LED 脚)。 */
-static GPIO_TypeDef      *s_drdy_ovr_port[AD7767_CH_COUNT];
-static uint16_t           s_drdy_ovr_pin[AD7767_CH_COUNT];
-static uint8_t            s_ch3_shared;      /* 1 = CH3 已并入 CH1 的触发 */
 
 const volatile AD7767_Ch_t *AD7767_GetCh(uint8_t ch)
 {
@@ -157,48 +149,63 @@ void AD7767_InitAll(void)
 {
     uint8_t ch;
 
+#if (AD7767_POWERED_CH_MASK != 0)
+    /* 掉电器件实验: 未唤醒通道的 SPI 外设彻底关闭 (2026-12-10) ——
+     * 1) HAL_SPI_DeInit -> HAL_SPI_MspDeInit: 关 SPI 时钟 + SCK/MISO/MOSI 引脚
+     *    HAL_GPIO_DeInit 回浮空复位态 ("时钟与引脚定义一并关闭");
+     * 2) 被唤醒通道照旧置 SPE=1 (寄存器直驱读要求 SPE=1, 见 ReadRaw24Isr 注释)。
+     * MX_SPIx_Init 仍保留在 main.c (CubeMX 管理区不能手改), 这里"先初始化再关闭",
+     * 终态一致; 重复走 InitAll(adc 命令/Reinit) 时对已关外设再 DeInit 只会返回
+     * HAL_ERROR, 无副作用。被关通道此后任何 HAL_SPI_* 调用只返回错误, 不会卡死;
+     * 诊断入口 ProbeSpi 已按掩码拦截。 */
+    for (ch = 0; ch < AD7767_CH_COUNT; ch++)
+    {
+        if (AD7767_CH_POWERED(ch))
+        {
+            s_dev[ch].spi->Instance->CR1 |= SPI_CR1_SPE;
+        }
+        else
+        {
+            (void)HAL_SPI_DeInit(s_dev[ch].spi);
+        }
+    }
+#else
     /* 寄存器直驱读要求 SPE=1, 而 HAL_SPI_Init() 结尾是关掉它的 -> 这里显式打开,
      * 免得第一次 ISR 读落在"还没被任何 HAL 收发碰过"的 SPI 上 (见 ReadRaw24Isr 注释) */
     for (ch = 0; ch < AD7767_CH_COUNT; ch++)
     {
         s_dev[ch].spi->Instance->CR1 |= SPI_CR1_SPE;
     }
+#endif
 
     AD7767_PowerDownAll();                      /* 先按住三片, 上电静默 */
+#if (AD7767_POWERED_CH_MASK != 0)
+    /* 掉电器件实验: 只唤醒掩码指定的器件, 其余 SYNC/PD 保持低 -> 不转换、不出 DRDY。
+     * 外部晶振只要供电仍在振荡, 但器件不工作, 对"是否多路同时转换引入干扰"等效。 */
+    for (ch = 0; ch < AD7767_CH_COUNT; ch++)
+    {
+        /* 统一走 AD7767_CH_POWERED 宏 (加档位只改 ad7767.h 一处, 勿再写 mask if 链) */
+        if (AD7767_CH_POWERED(ch))
+        {
+            AD7767_Sync(ch);                    /* 只唤醒指定器件 + 等待建立 */
+        }
+    }
+#else
     for (ch = 0; ch < AD7767_CH_COUNT; ch++)
     {
         AD7767_Sync(ch);                        /* 逐片复位 + 等待建立 */
     }
+#endif
 
     /* 三片都退出掉电并已等够 tSETTLING, 从现在起 DRDY 才有意义 */
     s_armed = 1U;
 
-#if AD7767_SINGLE_TRIGGER_3CH
-    /* ---- 方案 B: 单触发读三路 (2026-10-26) ----
-     * ① CH3 的 DRDY 实际在 PA15(line15 已归 PG15), 电平门控必须覆盖过去,
-     *    否则读 CH3 会去查 PE8(LED 脚) -> 永远 NOT_READY;
-     * ② EXTI 只留 CH2(line12): 关掉 line15(PG15) 与 line8(PE8)。
-     *    不关的话 PG15 仍会每秒打 32k 次中断, 同一路数据被读两遍
-     *    (AD7767 一个窗口只能读一次, 第二次返回 0x000000);
-     * ③ s_ch3_shared 必须为 0: 方案 C 那个"CH1 顺带读 CH3"的补丁在 B 模式下会造成重复读。
-     * 必须放在 s_armed=1 之后: 之前三片掉电, DRDY 电平没有意义。 */
-    AD7767_SyncInit();                                   /* PA15 配成输入上拉 */
-    AD7767_SetDrdyPin(AD7767_CH3, GPIOA, GPIO_PIN_15);    /* 电平检查指向真实引脚 */
-    EXTI->IMR &= ~((uint32_t)DRDY_AD7767_1_Pin | (uint32_t)DRDY_AD7767_3_Pin);
-    EXTI->PR   = (uint32_t)(DRDY_AD7767_1_Pin | DRDY_AD7767_2_Pin | DRDY_AD7767_3_Pin);
-    s_ch3_shared = 0U;
-#elif AD7767_CH3_SHARED_TRIGGER
-    /* 方案 C: CH3 的 DRDY 实际在 PA15, 而 line15 已归 PG15, 它自己的 EXTI 用不了。
-     * 做两件事:
-     *   ① 把 CH3 的 DRDY 电平检查改到 PA15 —— 否则两处门控都在查 PE8(LED 脚),
-     *      读 CH3 会一直返回 NOT_READY;
-     *   ② 关掉 CH3 的 EXTI(line8): PE8 无信号, 留着只会被 LED 噪声误触发。
-     * 必须放在 s_armed=1 之后: 之前三片掉电, DRDY 电平没有意义。 */
-    AD7767_SyncInit();                                   /* PA15 配成输入上拉 */
-    AD7767_SetDrdyPin(AD7767_CH3, GPIOA, GPIO_PIN_15);    /* 电平检查指向真实引脚 */
-    EXTI->IMR &= ~(uint32_t)DRDY_AD7767_3_Pin;            /* 关掉 line8 */
-    s_ch3_shared = 1U;
-#endif
+    /* 三路 DRDY 各占一条 EXTI(line10/12/15), 引脚模式(IT_FALLING + PULLUP)与
+     * SYSCFG 映射都由 CubeMX 生成的 gpio.c 完成, 这里**不要动 EXTI->IMR** ——
+     * 三路都必须保持使能。只清掉 SYNC 期间(器件掉电、DRDY 电平无意义)可能
+     * 积压的挂起标志, 否则恢复采集的瞬间会补进一串假触发。
+     * 顺序要求: 必须在 s_armed = 1 之后, 之前清 PR 没有意义。 */
+    EXTI->PR = (uint32_t)(DRDY_AD7767_1_Pin | DRDY_AD7767_2_Pin | DRDY_AD7767_3_Pin);
 }
 
 /**
@@ -234,6 +241,13 @@ uint32_t AD7767_ProbeSpi(uint8_t ch, uint8_t addr, uint8_t *out)
     if ((ch >= AD7767_CH_COUNT) || (s_dev[ch].spi == NULL))
         return 0xFFFFFFFFu;
 
+#if (AD7767_POWERED_CH_MASK != 0)
+    if (!AD7767_CH_POWERED(ch))
+    {
+        return 0xFFFFFFFFu;   /* 掉电器件实验: 该通道 SPI 已彻底关闭, 拒绝访问 */
+    }
+#endif
+
     dev = &s_dev[ch];
     tx[0] = addr;
     tx[1] = 0x00u;
@@ -266,13 +280,7 @@ uint8_t AD7767_DrdyIsLow(uint8_t ch)
         return 0U;
     }
 
-    /* 1 = DRDY 为低 = 数据已就绪; 0 = 未就绪 -> 上层跳过本次。
-     * 有覆盖时查覆盖引脚: 共享触发模式下 CH3 必须查 PA15 而不是 PE8。 */
-    if (s_drdy_ovr_port[ch] != NULL)
-    {
-        return ((s_drdy_ovr_port[ch]->IDR & s_drdy_ovr_pin[ch]) != 0U) ? 0U : 1U;
-    }
-
+    /* 1 = DRDY 为低 = 数据已就绪; 0 = 未就绪 -> 上层跳过本次。 */
     return (HAL_GPIO_ReadPin(s_dev[ch].drdy_port, s_dev[ch].drdy_pin) == GPIO_PIN_RESET) ? 1U : 0U;
 }
 
@@ -285,25 +293,9 @@ static uint8_t drdy_is_low_fast(uint8_t ch)
         return 0U;
     }
 
-    if (s_drdy_ovr_port[ch] != NULL)
-    {
-        return ((s_drdy_ovr_port[ch]->IDR & s_drdy_ovr_pin[ch]) != 0U) ? 0U : 1U;
-    }
-
     dev = &s_dev[ch];
     /* 直读 IDR，比 HAL_GPIO_ReadPin 快，ISR 里用 */
     return ((dev->drdy_port->IDR & dev->drdy_pin) != 0U) ? 0U : 1U;
-}
-
-void AD7767_SetDrdyPin(uint8_t ch, GPIO_TypeDef *port, uint16_t pin)
-{
-    if (ch >= AD7767_CH_COUNT)
-    {
-        return;
-    }
-
-    s_drdy_ovr_port[ch] = port;
-    s_drdy_ovr_pin[ch]  = pin;
 }
 
 static void cs_write(uint8_t ch, uint8_t low)
@@ -453,33 +445,22 @@ fail:
 _Static_assert((AD7767_BLK_TRIG * 8388608u) <= 0x7FFFFFFFu,
                "acc overflow: AD7767_BLK_TRIG * 2^23 must fit in int32");
 
-/**
- * @brief 触发事件记账 + 满 32 次收块 (不读数据)
- * @param ch       0..2
- * @param trig_cyc 本次触发瞬间的 DWT 拍数
- * @note  口径③: 1ms 块由 32 个**触发事件**划定。CH1 的每个 TIM6 tick 都是
- *        一次触发事件 —— 即使它落在 DRDY 高电平(t5)里没能读成功, 也必须记账。
- *        否则 32 次要等 32.6 个 tick(≈1.02ms), 80 点变成 81.5ms,
- *        帧间隔实测 82.35ms、帧率掉到 12.14fps (目标 80.000~80.031ms / 12.5fps)。
- */
-static void account_trigger(uint8_t ch, uint32_t trig_cyc)
+/* ---------------- 一个块结束(当前 24 点 = 0.75ms): 剔极值 + 离群门 + 记录时长 ----------------
+ * 抽出成独立函数, 供两种收块口径共用:
+ *   - 旧口径: 每路各数自己的 AD7767_BLK_TRIG 个触发 -> 各自调 close_block(ch)
+ *   - 统一时基: 主路数满 AD7767_BLK_TRIG 次 -> 一次循环为三路都调 close_block()
+ * 注意本函数不碰 trig_cnt —— 计数的归零由调用方统一做, 见 account_trigger。 */
+static void close_block(uint8_t ch, uint32_t trig_cyc)
 {
     AD7767_Ch_t *st_ch = &s_ch[ch];
 
-    st_ch->trig_total++;
-    st_ch->trig_cnt++;
-    if (st_ch->trig_cnt < AD7767_BLK_TRIG)
-    {
-        return;
-    }
-
-    /* ---------------- 一个 1ms 块结束: 剔极值 + 离群门 + 记录时长 ---------------- */
     if (st_ch->cnt > 0U)
     {
         int32_t  sum = st_ch->acc;
         uint16_t n   = st_ch->cnt;
         int32_t  blk;
 
+#if AD7767_BLOCK_PROCESS
         /* ① 块内剔极值: 丢掉最大/最小各一个再平均。
          *    单点坏值(错位读/SPI 毛刺)最多只影响 1/31 -> 直接消失;
          *    噪声代价约 +0.4dB, 可接受。样本太少(剔完没剩几个)时不剔。 */
@@ -577,6 +558,12 @@ static void account_trigger(uint8_t ch, uint32_t trig_cyc)
                 }
             }
         }
+#else
+        /* 不处理 (2026-12-11 对照实验): 块值 = 本块所有成功读数的算术平均。
+         * 剔极值与离群门全部跳过 -> 输出只由 ADC 读数决定, 不含任何替换/保持。
+         * blk_ref / ema_step / err_outlier 不再更新, 0x1A 里恒为 0 属预期。 */
+        blk = sum / (int32_t)n;
+#endif
 
         st_ch->block     = blk;
         st_ch->block_rdy = 1U;
@@ -595,8 +582,9 @@ static void account_trigger(uint8_t ch, uint32_t trig_cyc)
         st_ch->blk_drop++;
     }
 
-    /* 块时长必须量"块边界 → 块边界": 那是 32 个采样周期 = 1.000ms。
-     * 若量"块内首沿 → 块内末沿", 只有 31 个周期(969us), 会被误判成丢沿。 */
+    /* 块时长必须量"块边界 → 块边界": 那是 AD7767_BLK_TRIG 个采样周期
+     * (当前 24 点 = 0.750ms)。若量"块内首沿 → 块内末沿", 少一个周期,
+     * 会被误判成丢沿。 */
     {
         uint32_t now = trig_cyc;
 
@@ -627,6 +615,61 @@ static void account_trigger(uint8_t ch, uint32_t trig_cyc)
     st_ch->acc      = 0;
     st_ch->cnt      = 0U;
     st_ch->trig_cnt = 0U;
+}
+
+/**
+ * @brief 触发事件记账 + 按口径收块 (不读数据)
+ * @param ch       0..2
+ * @param trig_cyc 本次触发瞬间的 DWT 拍数
+ * @note  两种口径 (编译期 AD7767_UNIFIED_TIMEBASE):
+ *   0 = 旧: 每路各数 AD7767_BLK_TRIG 个触发, 各自收块。三片晶振 ppm 差 -> 块边界相对滑动。
+ *   1 = 统一时基: 只有主路 (AD7767_TIMEBASE_MASTER_CH) 的触发计数, 满 AD7767_BLK_TRIG 次
+ *       时一次为三路全部收块 -> 三路块边界严格同刻, 消除差模拍频伪影。
+ *        非主路仍照常累加自己的样本, 只是不单独收块; 它们的 trig_cnt 由
+ *        主路收块时一并清零, 保证三路永远在同一个"1ms 网格"上。
+ *   两种口径下 trig_total 都照常 ++, 触发率统计不受影响。
+ */
+static void account_trigger(uint8_t ch, uint32_t trig_cyc)
+{
+    AD7767_Ch_t *st_ch = &s_ch[ch];
+#if AD7767_UNIFIED_TIMEBASE
+    uint8_t c;      /* 仅统一时基路径需要: 主路满 32 时遍历三路收块 */
+#endif
+
+    st_ch->trig_total++;
+
+#if AD7767_UNIFIED_TIMEBASE
+    /* 统一时基: 只有主路的触发计数有用, 其它路不在这里收块。
+     * 非主路的 trig_cnt 保持为 0, 由主路收块时统一清零。 */
+    if (ch != AD7767_TIMEBASE_MASTER_CH)
+    {
+        return;
+    }
+#endif
+
+    st_ch->trig_cnt++;
+    if (st_ch->trig_cnt < AD7767_BLK_TRIG)
+    {
+        return;
+    }
+
+#if AD7767_UNIFIED_TIMEBASE
+    /* 主路满 32 次: 三路同时收块。注意 trig_cyc 用的是主路时刻,
+     * 这样三路的 blk_dur 量的是同一个 1ms 网格, 便于对拍。 */
+    for (c = 0; c < AD7767_CH_COUNT; c++)
+    {
+        /* 未唤醒的通道不参与收块: 它的 cnt 恒为 0, 收块只会让 blk_drop 以
+         * 1kHz 增长 (0x1A 统计被污染), 且对输出没有任何贡献 (2026-12-11)。 */
+        if (!AD7767_CH_POWERED(c))
+        {
+            continue;
+        }
+        s_ch[c].trig_cnt = 0U;      /* 先清零, 免得 close_block 内部再动它 */
+        close_block(c, trig_cyc);
+    }
+#else
+    close_block(ch, trig_cyc);
+#endif
 }
 
 /**
@@ -701,87 +744,22 @@ static void handle_trigger(uint8_t ch)
 
 void AD7767_OnDrdyPin(uint16_t gpio_pin)
 {
-#if AD7767_SINGLE_TRIGGER_3CH
-    /* ---- 方案 B: 单触发读三路 (2026-10-26) ----
-     * 只有 CH2/PH12 这一条 EXTI 在工作(InitAll 里已把 line15/line8 屏蔽),
-     * 一次中断里串行读三路。三路 DRDY 已由硬件单源时钟锁死(实测 LL=100%,
-     * drift=0.00%/67s), 所以"一次边沿代表三路都就绪"是成立的。
-     *
-     * 顺序 CH2 -> CH1 -> CH3:
-     *   CH2 是本次触发的源, 它的可读窗口最新鲜, 先读;
-     *   CH1/CH3 与它锁相, 再花 2×5.4us 仍在 30.76us 窗口内。
-     * 每路内部照旧做 DRDY 电平门控与 late 检查(handle_trigger -> ReadRaw24Isr),
-     * 所以哪怕将来时钟重新出现漂移, 也只会体现为 ready/late 计数, 不会读出脏码。 */
-    if (gpio_pin == DRDY_AD7767_2_Pin)
-    {
-        handle_trigger(AD7767_CH2);
-        handle_trigger(AD7767_CH1);
-        handle_trigger(AD7767_CH3);
-    }
-#else
-    /* 引脚掩码 -> 通道 (2026-10-21 起的拓扑):
-     *   CH1 = PG15/pin15 ┐ 同在 EXTI15_10 向量, 串行处理
-     *   CH2 = PH12/pin12 ┘
-     *   CH3 = PE8 /pin8   在 EXTI9_5 向量, 与上面同级 -> 不嵌套
+    /* 三路各自 EXTI, 每路在自己的下降沿只读自己那一趟 SPI。
+     * 拓扑: CH1=PG10(line10) / CH2=PH12(line12) / CH3=PA15(line15),
+     * 三者同在 EXTI15_10 向量里, 由 stm32f4xx_it.c 的 handler 依次分派。
      * 三个掩码必须两两不同(编译期断言保证), 否则会有一路永远命中不到。 */
-    if (gpio_pin == DRDY_AD7767_2_Pin)
-    {
-        handle_trigger(AD7767_CH2);
-    }
-    else if (gpio_pin == DRDY_AD7767_1_Pin)
+    if (gpio_pin == DRDY_AD7767_1_Pin)
     {
         handle_trigger(AD7767_CH1);
-
-#if AD7767_CH3_SHARED_TRIGGER
-        /* 三路时钟同源 -> CH3 的 DRDY 与 CH1 同时到达(实测 LL=100%, skew p99=0),
-         * 所以顺带把 CH3 也读走: 它不需要自己的 EXTI, 也就不需要 PE8 飞线。
-         * 顺序不能反: CH1 的边沿是本次中断的起点, 先读它。 */
-        if (s_ch3_shared != 0U)
-        {
-            handle_trigger(AD7767_CH3);
-        }
-#endif
+    }
+    else if (gpio_pin == DRDY_AD7767_2_Pin)
+    {
+        handle_trigger(AD7767_CH2);
     }
     else if (gpio_pin == DRDY_AD7767_3_Pin)
     {
-        /* 共享触发模式下 CH3 已经由 CH1 的中断读走, 这里必须跳过:
-         * 同一个 DRDY 窗口读两次, 第二次必返回 0x000000。 */
-        if (s_ch3_shared == 0U)
-        {
-            handle_trigger(AD7767_CH3);
-        }
+        handle_trigger(AD7767_CH3);
     }
-#endif /* AD7767_SINGLE_TRIGGER_3CH */
-}
-
-void AD7767_Ch1TickIsr(void)
-{
-    /* 【回退路径专用】 AD7767_CH1_USE_EXTI=1 时不会有人调用本函数:
-     * TIM6 不启动, 而且 Ch1TickStart() 还会主动把它关掉。
-     * 下一句只在回退模式(AD7767_CH1_USE_EXTI=0)下有意义。 */
-    /* 由 TIM6_DAC_IRQHandler() 调用 (31.25us 一次) */
-    /* CH1 的 PG15 没有对应的 EXTI 通道(F407 只有 EXTI0~15, line15 已被 PA15 占),
-     * 所以只能让 TIM6 每 31.25us 来"敲一次门"。但定时器和器件各用自己的时钟,
-     * 名义都是 32kSPS、实际会缓慢漂移, 于是 tick 偶尔正好落在 DRDY 高电平的
-     * t5 = 492ns(输出寄存器更新中, 禁止读)里。
-     * 这时必须跳过: 用 PG15 电平当门控, 记一次 skip 而不是去读。
-     * 理论 skip 占比 = t5 / T = 0.492us / 31.25us ≈ 1.57%,
-     * 所以 skip 计数本身就是"DRDY 占空比"的固件侧实测。 */
-    if (s_armed == 0U)
-    {
-        return;     /* 器件还在掉电(未执行过 AD7767_InitAll), DRDY 无意义, 不读也不计数 */
-    }
-
-    if (drdy_is_low_fast(AD7767_CH1) == 0U)
-    {
-        /* 落在 DRDY 高电平(t5)里: 本次不能读, 但它**仍然是一次触发事件**,
-         * 必须记账, 否则 1ms 块会被拉长到 32.6 个 tick (见 account_trigger 注释)。 */
-        s_ch[AD7767_CH1].skip++;
-        account_trigger(AD7767_CH1, AD7767_NowCycles());
-        return;
-    }
-
-    handle_trigger(AD7767_CH1);
 }
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
@@ -812,14 +790,30 @@ void AD7767_DrdyIrqSetEnable(uint8_t enable)
          * (表现为某一块的 blk_dur 短暂异常)。 */
         EXTI->PR = (uint32_t)(DRDY_AD7767_2_Pin | DRDY_AD7767_1_Pin|DRDY_AD7767_3_Pin);
         HAL_NVIC_ClearPendingIRQ(EXTI15_10_IRQn);
-        HAL_NVIC_ClearPendingIRQ(EXTI9_5_IRQn);
+#if (AD7767_POWERED_CH_MASK != 0)
+        /* 掉电器件实验: IMR 只留被唤醒器件的 DRDY line。
+         * line10/12/15 共用同一个向量, 只能靠 IMR 屏蔽, 不能关 NVIC。
+         * 统一走 AD7767_CH_POWERED 宏 (编译期展开), 加档位只改 ad7767.h 一处。 */
+        {
+            uint32_t keep = 0u;
+#if AD7767_CH_POWERED(AD7767_CH1)
+            keep |= DRDY_AD7767_1_Pin;
+#endif
+#if AD7767_CH_POWERED(AD7767_CH2)
+            keep |= DRDY_AD7767_2_Pin;
+#endif
+#if AD7767_CH_POWERED(AD7767_CH3)
+            keep |= DRDY_AD7767_3_Pin;
+#endif
+            EXTI->IMR &= ~((uint32_t)(DRDY_AD7767_1_Pin | DRDY_AD7767_2_Pin | DRDY_AD7767_3_Pin));
+            EXTI->IMR |= keep;
+        }
+#endif
         HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
-        HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
     }
     else
     {
         HAL_NVIC_DisableIRQ(EXTI15_10_IRQn);
-        HAL_NVIC_DisableIRQ(EXTI9_5_IRQn);
     }
 }
 
@@ -829,31 +823,18 @@ void AD7767_DrdyIrqSetEnable(uint8_t enable)
 /* -------------------------------------------------------------------------- */
 /*  判读逻辑在 tcp_echoserver.c 的 sync 命令里; 这里只负责"采样 + 记账"。 */
 
-void AD7767_SyncSetCh3Pin(GPIO_TypeDef *port, uint16_t pin)
-{
-    if ((port != NULL) && (pin != 0U))
-    {
-        s_sync_ch3_port = port;
-        s_sync_ch3_pin  = pin;
-    }
-}
-
 void AD7767_SyncInit(void)
 {
-    GPIO_InitTypeDef gi;
-
-    /* PA15 复位后是 JTDI(上拉输入), 但"依赖复位默认值"不可靠: 显式配成输入+上拉。
-     * 不写进 .ioc(否则 CubeMX 重生成会改回去), 也不影响 SWD(只用 PA13/PA14)。
-     * GPIOE 时钟一并打开, 将来把 DRDY 飞到 PE8 时同一份代码不用改。 */
+    /* 【2026-12-03 改为只开时钟, 不再重配引脚模式】
+     * 三路 DRDY 现在都由 CubeMX 生成代码(gpio.c)配成 GPIO_MODE_IT_FALLING + PULLUP:
+     *   CH1=PG10 / CH2=PH12 / CH3=PA15。
+     * 本函数原来会把 CH3 的 DRDY 脚改成纯 GPIO_MODE_INPUT, 覆盖掉 IT_FALLING。
+     * 实测 HAL_GPIO_Init 只改 MODER/PUPDR、不动 SYSCFG->EXTICR 与 EXTI->FTSR,
+     * 所以 EXTI 侥幸仍然可用 —— 但那是在依赖 HAL 的实现细节。
+     * PA15 现在是真实的 EXTI 触发脚, 一旦 HAL 行为变化就会静默打断 CH3 采集。
+     * 诊断本身只用 IDR 读电平, 任何输入配置都能用, 所以这里无事可做。 */
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOE_CLK_ENABLE();
-
-    gi.Pin       = s_sync_ch3_pin;
-    gi.Mode      = GPIO_MODE_INPUT;
-    gi.Pull      = GPIO_PULLUP;
-    gi.Speed     = GPIO_SPEED_FREQ_LOW;
-    gi.Alternate = 0U;
-    HAL_GPIO_Init(s_sync_ch3_port, &gi);
 }
 
 /**
@@ -871,7 +852,7 @@ static void sync_sample_isr(void)
 
     /* 进入瞬间的组合: 距边沿约 1~2us(HAL 回调链开销)。
      * 若三路真同步, 另两路早已为低 -> combo 恒为 3。 */
-    if ((GPIOG->IDR & DRDY_AD7767_1_Pin) == 0U)        { combo |= 2U; }
+    if ((DRDY_AD7767_1_GPIO_Port->IDR & DRDY_AD7767_1_Pin) == 0U)        { combo |= 2U; }
     if ((s_sync_ch3_port->IDR & s_sync_ch3_pin) == 0U) { combo |= 1U; }
 
     s_sync.combo[combo]++;
@@ -879,7 +860,7 @@ static void sync_sample_isr(void)
 
     for (i = 0U; i < AD7767_SYNC_SKEW_MAX; i++)
     {
-        if ((n1 == 0xFFu) && ((GPIOG->IDR & DRDY_AD7767_1_Pin) == 0U))
+        if ((n1 == 0xFFu) && ((DRDY_AD7767_1_GPIO_Port->IDR & DRDY_AD7767_1_Pin) == 0U))
         {
             n1 = i;
         }
@@ -920,16 +901,14 @@ void AD7767_SyncStart(void)
 
     AD7767_SyncInit();
 
-    /* 只留 PH12(EXTI12) 触发: 屏蔽 PG15(line15) 与 PE8(line8)。
-     * 否则 PG15 每秒仍打 32k 次空中断, 既浪费又会打乱统计。
+    /* 只留 PH12(EXTI12) 作为诊断的时间零点: 屏蔽 CH1(line10) 与 CH3(line15)。
+     * 否则那两路每秒仍各打 32k 次中断, 既浪费又会打乱统计。
      * 注意 IMR 的位号 = 引脚号, 所以可直接用引脚宏当掩码。 */
     EXTI->IMR &= ~((uint32_t)DRDY_AD7767_1_Pin | (uint32_t)DRDY_AD7767_3_Pin);
     EXTI->PR   = (uint32_t)(DRDY_AD7767_1_Pin | DRDY_AD7767_2_Pin | DRDY_AD7767_3_Pin);
 
     HAL_NVIC_ClearPendingIRQ(EXTI15_10_IRQn);
-    HAL_NVIC_ClearPendingIRQ(EXTI9_5_IRQn);
-    HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);    /* PH12 在这个向量里, 必须开 */
-    HAL_NVIC_DisableIRQ(EXTI9_5_IRQn);     /* PE8 无信号, 关掉省干扰 */
+    HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);    /* 三路都在这个向量里 */
 
     s_sync_running = 1U;
 }
@@ -938,24 +917,12 @@ void AD7767_SyncStop(void)
 {
     s_sync_running = 0U;
 
-    /* 恢复 PG15 的触发能力, 并清掉屏蔽期间积压的沿,
-     * 否则恢复采集的瞬间会补进一串假触发。
-     * PE8 只在"非共享触发"模式下恢复 —— 共享模式下它一直是关的(见 InitAll)。 */
-#if AD7767_SINGLE_TRIGGER_3CH
-    /* 方案 B: 只该有 line12 在工作。若恢复 PG15, CH1 会被读两遍
-     * (一次来自它自己的沿, 一次来自 CH2 中断里的串行读) -> 第二个读回 0x000000。 */
-    EXTI->IMR &= ~((uint32_t)DRDY_AD7767_1_Pin | (uint32_t)DRDY_AD7767_3_Pin);
-#else
-    EXTI->IMR |= (uint32_t)DRDY_AD7767_1_Pin;
-    if (s_ch3_shared == 0U)
-    {
-        EXTI->IMR |= (uint32_t)DRDY_AD7767_3_Pin;
-    }
-#endif
+    /* 恢复 CH1/CH3 的触发能力(诊断期间只留了 line12), 并清掉屏蔽期间积压的沿,
+     * 否则恢复采集的瞬间会补进一串假触发。 */
+    EXTI->IMR |= (uint32_t)(DRDY_AD7767_1_Pin | DRDY_AD7767_3_Pin);
     EXTI->PR   = (uint32_t)(DRDY_AD7767_1_Pin | DRDY_AD7767_2_Pin | DRDY_AD7767_3_Pin);
 
     HAL_NVIC_ClearPendingIRQ(EXTI15_10_IRQn);
-    HAL_NVIC_ClearPendingIRQ(EXTI9_5_IRQn);
 
     /* NVIC 不在这里打开: 采集恢复由调用方的 w2_pipeline_resume() 负责。 */
 }
@@ -971,76 +938,7 @@ const AD7767_SyncDiag_t *AD7767_SyncGet(void)
 }
 
 
-/* -------------------------------------------------------------------------- */
-/*  CH1 的读节拍: 两条路, 由 AD7767_CH1_USE_EXTI 选择 (纯用户代码, 不进 CubeMX)  */
-/* -------------------------------------------------------------------------- */
-/*  1) EXTI 方案 (AD7767_CH1_USE_EXTI=1, 2026-10-21 起):
- *     CH1 由 PG15/EXTI15 的下降沿直接触发, TIM6 彻底退场 —— 下面那个配置函数
- *     不参与编译, Start/Stop 变成"确保定时器是停的", 因此不再有 31.25us 的
- *     周期中断。三路读全部由各自器件的 DRDY 边沿驱动, 相位与器件锁死。
- *  0) TIM6 方案 (回退用):
- *     TIM6 每 31.25us 敲一次门 + PG15 电平门控。硬件已改线时不要用这一档
- *     (CH3 的 DRDY 已不在 PA15/EXTI15 上)。
- *
- * 为什么不用 CubeMX 配 TIM6: 在 .ioc 里手工加 TIM6.* 键 CubeMX 不认(它不把这个
- * 外设标成 activated), 一 GENERATE 就会把相关代码删掉。TIM6 是"只计数、无引脚"
- * 的基本定时器, 裸寄存器配置只有十几行, 放在驱动里永远不会被重生成覆盖。
- * 另外这里绕开了 HAL_TIM_IRQHandler: 每秒要进 32000 次, 每次省几十拍很值。 */
-#define AD7767_CH1_TICK_PSC   0u
-#define AD7767_CH1_TICK_ARR   2624u   /* 84MHz / (0+1) / (2624+1) = 32000Hz = 31.25us */
 
-#if !AD7767_CH1_USE_EXTI
-static void ch1_tick_timer_config(void)
-{
-    __HAL_RCC_TIM6_CLK_ENABLE();
-
-    TIM6->CR1  = TIM_CR1_URS;      /* 只有溢出才置 UIF; 同时保持计数器停止 */
-    TIM6->PSC  = AD7767_CH1_TICK_PSC;
-    TIM6->ARR  = AD7767_CH1_TICK_ARR;
-    TIM6->EGR  = TIM_EGR_UG;       /* 立即把 PSC/ARR 装进影子寄存器 */
-    TIM6->SR   = 0u;               /* UG 会顺手置 UIF, 不清的话开中断就白进一次 */
-    TIM6->DIER = TIM_DIER_UIE;
-
-    HAL_NVIC_SetPriority(TIM6_DAC_IRQn, 1, 0);   /* 与 EXTI15_10 同级 -> 互不抢占 */
-    HAL_NVIC_ClearPendingIRQ(TIM6_DAC_IRQn);
-    HAL_NVIC_EnableIRQ(TIM6_DAC_IRQn);
-}
-#endif /* !AD7767_CH1_USE_EXTI */
-
-void AD7767_Ch1TickStart(void)
-{
-#if AD7767_CH1_USE_EXTI
-    /* CH1 已改由 PG15/EXTI15 硬件触发: **绝不能再启动 TIM6**。
-     * 器件一个 DRDY 窗口只允许读一次, 双触发会让第二次读返回 0x000000。
-     * 这里主动把定时器关掉, 保证任何调用路径(含 w2_pipeline_resume)都不会
-     * 把轮询重新打开。TIM6 时钟未使能时这些写操作无副作用。 */
-    TIM6->CR1  &= ~TIM_CR1_CEN;
-    TIM6->DIER  = 0u;
-    TIM6->SR    = 0u;
-#else
-    ch1_tick_timer_config();       /* 幂等; 每次重装同时把相位归零, 行为可复现 */
-    TIM6->CNT = 0u;
-    TIM6->CR1 |= TIM_CR1_CEN;
-#endif
-}
-
-void AD7767_Ch1TickStop(void)
-{
-    TIM6->CR1  &= ~TIM_CR1_CEN;
-    TIM6->DIER  = 0u;
-    TIM6->SR    = 0u;              /* 丢弃积压的 UIF, 恢复时不会补一次假 tick */
-}
-
-void TIM6_DAC_IRQHandler(void)
-{
-    /* 向量名是 TIM6_DAC_IRQHandler (TIM6 与 DAC 共用一条, 本项目没用 DAC)。
-     * 不走 HAL_TIM_IRQHandler: 只清 UIF 再干活。 */
-    if ((TIM6->SR & TIM_SR_UIF) != 0U)
-    {
-        TIM6->SR = (uint32_t)~TIM_SR_UIF;   /* SR 是 rc_w0: 写 0 清标志 */
-        AD7767_Ch1TickIsr();
-    }
-}
 
 
 /* -------------------------------------------------------------------------- */

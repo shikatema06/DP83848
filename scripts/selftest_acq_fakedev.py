@@ -17,7 +17,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import onekey_upgrade_gui as G
 import onekey_upgrade as U
 
-HDR = bytes.fromhex("02012531323334")
+HDR = bytes.fromhex("02012541424344")   # v2: 41 42 43 44 ("ABCD")
 TAIL = bytes.fromhex("ADDADDAA")
 ACK = bytes.fromhex("020105000000DDAA")
 

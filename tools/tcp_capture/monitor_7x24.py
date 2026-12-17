@@ -48,7 +48,9 @@ from pathlib import Path
 
 # ===================== 帧结构常量 (与板子 tcp_echoserver.c 一致) =====================
 # 2026-10-19 W3.1: 498B(16bit,480B数据) -> 738B(24bit,720B数据)
-FRAME_HDR = bytes.fromhex("02012531323334")   # 帧头 7 字节
+FRAME_HDR = bytes.fromhex("02012541424344")   # 帧头 7 字节 (v2: 41 42 43 44 = "ABCD")
+# 未烧新固件的板子仍发 v1 帧头 31 32 33 34, 一并接受, 过渡期不会误报丢帧。
+FRAME_HDRS = (FRAME_HDR, bytes.fromhex("02012531323334"))
 FRAME_TAIL = bytes.fromhex("ADDADDAA")         # 帧尾 4 字节
 FRAME_LEN = 738                                # 总长 7+720+11
 HDR_LEN = 7
@@ -105,7 +107,11 @@ class FrameParser:
     def _drain(self):
         n = len(self.buf)
         while True:
-            pos = self.buf.find(FRAME_HDR, self._search)
+            pos = -1
+            for h in FRAME_HDRS:                  # 取两种帧头里最靠前的那个
+                p = self.buf.find(h, self._search)
+                if p >= 0 and (pos < 0 or p < pos):
+                    pos = p
             if pos < 0:
                 keep = max(0, n - (HDR_LEN - 1))
                 del self.buf[:keep]

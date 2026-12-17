@@ -9,7 +9,7 @@ Division of labour with monitor_7x24.py:
   - monitor_7x24.py: 7x24 long run, only counts frame loss / disconnects, no decoding
 
 Frame layout (must match Core/Src/tcp_echoserver.c):
-  offset 0..6    : 02 01 25 31 32 33 34
+  offset 0..6    : 02 01 25 41 42 43 44
   offset 7..726  : 720 B payload = 3 ch x 80 pts x 3 B (big-endian 24-bit two's complement)
                    channel ch, point i -> 7 + ch*240 + i*3
   offset 727..730: 00 00 00 00
@@ -31,7 +31,9 @@ import time
 
 # ---- frame constants (keep in sync with firmware) ----
 FRAME_LEN = 738
-HDR = bytes.fromhex("02012531323334")
+HDR = bytes.fromhex("02012541424344")   # v2: 02 01 25 41 42 43 44 ("ABCD")
+# 还没烧新固件的板子仍发 v1 帧头 31 32 33 34, 一并接受, 免得升级过渡期误报失败。
+HDRS = (HDR, bytes.fromhex("02012531323334"))
 HDR_LEN = 7
 CH_NUM = 3
 PTS_PER_CH = 80
@@ -85,7 +87,11 @@ def recv_frames(sock, want, timeout_s):
             del buf[:8]
 
         while len(frames) < want:
-            pos = buf.find(HDR)
+            pos = -1
+            for h in HDRS:                       # 取两种帧头里最靠前的那个
+                p = buf.find(h)
+                if p >= 0 and (pos < 0 or p < pos):
+                    pos = p
             if pos < 0:
                 keep = max(0, len(buf) - (HDR_LEN - 1))
                 del buf[:keep]

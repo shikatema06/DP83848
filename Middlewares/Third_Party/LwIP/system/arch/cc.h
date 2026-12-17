@@ -82,7 +82,12 @@ typedef int sys_prot_t;
 #define LWIP_PLATFORM_ASSERT(x) do {printf("Assertion \"%s\" failed at line %d in %s\n", \
                                      x, __LINE__, __FILE__); } while(0)
 
-/* Define random number generator function */
+/* Define random number generator function
+ * 2026-12-03 恢复 #ifndef 保护: Bootloader 与 App 都包含本头文件, 且构建系统
+ * 可能已用 -D 定义过 LWIP_RAND, 无保护会刷一串 "redefined" 告警。
+ * 该保护此前加过, 本次 CubeMX 重生成把它覆盖掉了。 */
+#ifndef LWIP_RAND
 #define LWIP_RAND() ((u32_t)rand())
+#endif
 
 #endif /* __CC_H__ */

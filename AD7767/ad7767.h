@@ -8,53 +8,26 @@
 #define AD7767_CH1        0
 #define AD7767_CH2        1
 #define AD7767_CH3        2
-/* ---------- W2 采集管道（口径③：32 个触发事件 = 1 ms 窗口） ---------- */
-#define AD7767_BLK_TRIG    32u   /* 每块的触发事件数 */
+/* ---------- W2 采集管道（口径③：每个块由 AD7767_BLK_TRIG 个触发事件平均） ----------
+ * 2026-12-14: 32 -> 24。24 点 @32kSPS = 0.75ms; 送 FIFO 的节奏由 TIM6 以
+ * 1ms 固定周期搬运, 与出块周期解耦 (见 tcp_echoserver.c 的 block_latch). */
+#define AD7767_BLK_TRIG    24u   /* 每块的触发事件数 (24 点 = 0.75ms @32kSPS) */
 #define AD7767_FRAME_PTS   80u   /* 每帧点数 */
 #define AD7767_CYC_PER_US  168u  /* SYSCLK 168 MHz -> 1 µs = 168 拍（仅用于显示换算） */
 
-/* ---- CH1 触发源选择 (2026-10-21) ----
- * 1 = PG15/EXTI15 硬件下降沿触发（当前方案）:
- *       硬件前提: PG15 接 EXTI15; CH3 的 DRDY 改接 PE8(EXTI8) 以腾出 line15。
- *       三路全部"由各自器件的 DRDY 边沿触发", 相位与器件锁死, 不会再出现
- *       TIM6 与 TCXO 的 22.6ppm 拍频导致的 24bit 比特窗口错位。
- * 0 = TIM6 每 31.25us 轮询 + PG15 电平门控（旧方案, 仅作回退）:
- *       注意: 该方案下 CH3 必须回到 PA15/EXTI15 —— 硬件已改线时不要用这种方式。
- * 改动只影响"谁来触发读", 不改帧格式/口径③/点数。 */
-#ifndef AD7767_CH1_USE_EXTI
-#define AD7767_CH1_USE_EXTI  1
-#endif
-
-/* ---- CH3 与 CH1 共用一条 EXTI 的读法 (2026-10-23, 方案 C) ----
- * 背景: 三路时钟已同源(实测 DRDY 同步, LL=100%, skew p99=0);
- *       但 PG15(CH1) 与 PA15(CH3) 都只能映射到 EXTI line15,
- *       EXTI->EXTICR 一次只能选一个端口, 而 CH3 真正的 EXTI 脚 PE8 还没飞线。
- * 做法: line15 保持给 PG15, 在 CH1 的下降沿中断里**顺带读一次 CH3 的 SPI3**。
- *       CH3 自己的 EXTI(line8) 常关 —— PE8 上是 LED, 留着只会被噪声误触发。
- * 判据: 进入 CH1 中断时 CH3 的 DRDY 早已为低(实测 skew=0), 数据一定就绪。
- * 代价: CH1 的中断从读 1 路变成读 2 路, 约 8~11us; 可读窗口 30.76us, 余量约 2.8 倍。
- * 回退: 置 0 即回到"三路各自 EXTI"的行为(此时 CH3 必须先把 PE8 飞线做出来)。 */
-#ifndef AD7767_CH3_SHARED_TRIGGER
-#define AD7767_CH3_SHARED_TRIGGER  1
-#endif
-
-/* ---- 单触发读三路 (2026-10-26, 方案 B, 分支 one_sync_clk) ----
- * 背景: 三路 DRDY 已被硬件单源时钟锁死 —— sync 诊断实测 67 s 内
- *       LL=100.00%(2142207/2142207)、窗口漂移 0.00%、CH3 缺信号 0%。
- *       既然三路同时到达, 就没必要给两路各配一条中断。
- * 做法: 只保留 CH2/PH12 这一条 EXTI(line12, 三个引脚里最干净的),
- *       一次中断里按 CH2 -> CH1 -> CH3 顺序串行读三路 SPI3 字节。
- *       顺序理由: CH2 是本次触发的源, 窗口最新鲜; 另两路与它锁相, 仍在可读窗口内。
- * 收益: 中断 64k -> 32k 次/秒, CPU ≈52% -> ≈18%, 不依赖 PE8 飞线,
- *       三路在同一次中断内读取 -> 天然对齐。
- * 代价: 单次 ISR 从 8~11us 变到 ≈16us(窗口 30.76us, 余量 1.9 倍),
- *       且某一路 SPI 异常会拖累另两路; 切换后必须用 dwt 实测 + 长跑看 late/ready/timeout。
- * 配套: 置 1 时 InitAll() 会把 EXTI->IMR 只留 bit12(PH12), 关掉 bit15(PG15) 与 bit8(PE8),
- *       并把 CH3 的 DRDY 电平检查覆盖到 PA15(真实 DRDY 脚, 不是 LED 脚 PE8)。
- * 回退: 置 0 即回到方案 C(AD7767_CH3_SHARED_TRIGGER 生效)。 */
-#ifndef AD7767_SINGLE_TRIGGER_3CH
-#define AD7767_SINGLE_TRIGGER_3CH  1
-#endif
+/* ---- 触发架构 (2026-12-03 定案, 已固化为"三路各自 EXTI") ----
+ * 硬件: CH1=PG10(EXTI10) / CH2=PH12(EXTI12) / CH3=PA15(EXTI15),
+ *       三条互不冲突的中断线, 均配成 GPIO_MODE_IT_FALLING + PULLUP
+ *       (由 CubeMX 生成, 见 Core/Src/gpio.c, 以 .ioc 为唯一权威源)。
+ * 做法: 每个通道在自己的 DRDY 下降沿进中断, 只读自己那一路的 SPI。
+ *
+ * 【为什么不沿用历史方案】旧板 PG15 与 PA15 抢同一条 line15, 曾先后用过
+ *   "CH1 中断里顺带读 CH3"(方案 C) 与 "只留 CH2 一条中断串行读三路"(方案 B)。
+ *   新板三线分开后前提消失; 更关键的是实测本板三路 DRDY **并非同源锁相**
+ *   (sync 诊断: LL=88.09%, 跨窗口 drift=0.45%), 而单触发方案依赖"三路同时到达"。
+ *   实测后果: CH1 ready+late 3.4%、CH3 2.7%(CH2 作为触发源为 0),
+ *   并出现 7.6 秒连续坏值段(7762 点漏进数据流)。改为各自触发后全部归零。
+ *   历史实现保留在 baseline_v2.0.0-sync/ 快照中, 供将来"真正单时钟锁相"时参考。 */
 
 /* ---- 坏值抑制参数 (2026-10-19 起, 2026-10-21 阈值改自适应) ----
  * 现象: CH1 读相位滑到 DRDY 更新边界时, 读出的 24bit 是"正确码的 1/2/8 位
@@ -84,6 +57,26 @@
 #define AD7767_OUTLIER_CONFIRM   100u
 #define AD7767_HOLD_FORCE        4000u
 
+/* ---- 块值处理开关 (2026-12-11 新增) ----
+ * 1 = 剔极值 + 自适应离群门 (原逻辑)
+ * 0 = 不做任何处理: 块值 = 本块所有成功读数的算术平均
+ *
+ * 【为什么加这个开关】2026-12-10 三份 60 s 数据实测: 相邻块最大跳变只有 9 LSB,
+ *   远低于离群门下限 20000 LSB -> 门一次都没触发; 块值 sigma(4~12 LSB) 乘 sqrt(30)
+ *   正好等于 ADC 单点本底(20~67 LSB), 说明 32 点平均只是在做 sqrt(30) 降噪。
+ *   置 0 后输出即"纯平均", 用来做对照: 若低频成分在 0/1 两种配置下幅度一致,
+ *   就证明它来自采集侧而不是本函数的处理。
+ *
+ * 【置 0 时的可观测差异】blk_ref / ema_step / cand_cnt / hold_cnt / err_outlier
+ *   全部不再更新, 所以 0x1A 统计里 err_outlier 恒为 0 属预期, 不是故障。
+ *
+ * 【注意】本开关只关"块内剔极值"与"跨块离群门", 不动 32 点平均本身 ——
+ *   每 1 ms 只出 1 个值是由帧结构(每帧每通道 80 点、12.5 fps)决定的,
+ *   真要保留每个原始码需要改帧格式与带宽, 不在本开关范围内。 */
+#ifndef AD7767_BLOCK_PROCESS
+#define AD7767_BLOCK_PROCESS     0
+#endif
+
 /* ---- 输出位宽 (2026-10-22 新增) ----
  * 24 = AD7767 原生 24bit (默认, 之前的全部行为)
  * 19 = 旧单探头系统兼容模式: 把 1ms 块的 24bit 码值算术右移 5 位再送出去,
@@ -105,6 +98,95 @@
 #define AD7767_STREAM_BITS  19
 #endif
 #define AD7767_STREAM_SHIFT  (24 - AD7767_STREAM_BITS)   /* 0(原生) 或 5(旧系统兼容) */
+
+/* ---- 收块口径 (2026-12-09 引入统一时基, 2026-12-14 切回逐路收块做对照) ----
+ * 0 = 逐路收块: 每路各数自己的 AD7767_BLK_TRIG 个触发事件收块 (当前生效)
+ * 1 = 统一时基: 只让主路(CH2)的触发事件计数, 满 AD7767_BLK_TRIG 次时一次性为三路收块。
+ *
+ * 为什么要做: 三片 AD7767 各用自己的晶振, ODR 相差约 14 ppm -> 每 2.23 s
+ * 相对滑过一个采样点, 表现为 0.44 Hz 基频 + 0.87 Hz 二次谐波的差模锯齿。
+ * 旧行为下三路各自按自己的 ODR 收块, 块边界相对滑动; 统一时基后三路块边界
+ * 严格对齐, 差分伪影应当消失 (单时钟采集的实验已证伪"外部机械扰动"归因)。
+ *
+ * 回退: 改成 1 重编译即恢复 2026-12-09 的统一时基逻辑。
+ * 备份: DP83848/_backup_20261209/ 与 git branch backup/unified_timebase_20261209 */
+#ifndef AD7767_UNIFIED_TIMEBASE
+#define AD7767_UNIFIED_TIMEBASE  0
+#endif
+/* 统一时基的主路定义在下面 AD7767_POWERED_CH_MASK 之后: 主路必须是"被唤醒"的
+ * 通道, 依赖档位宏。主路掉电时 account_trigger 会为所有通道提前返回 -> 1ms 块
+ * 永不产生, 一帧都发不出去 (2026-12-11)。 */
+
+
+/* ---- 掉电器件实验 (2026-12-09): 只唤醒部分 AD7767 ----
+ * 0 = 三片全开 (原始行为)
+ * 1 = 只唤醒 CH2, CH1/CH3 的 SYNC/PD 保持低 -> 掉电不转换
+ *     (2026-12-10 起: 未唤醒通道的 SPI 外设也彻底关闭 —— InitAll 里
+ *      HAL_SPI_DeInit 关时钟, SCK/MISO/MOSI 引脚回复位态, 见 ad7767.c)
+ * 2 = 只唤醒 CH1 + CH2, CH3 掉电 (2026-12-10 第二轮: 加路阶梯第 2 步, SPI3 外设彻底关闭)
+ * 3 = 只唤醒 CH2 + CH3, CH1 掉电 (2026-12-10 晚: SPI1 外设彻底关闭)
+ * 4 = 只唤醒 CH1, CH2/CH3 掉电 (2026-12-11 新增, SPI2/SPI3 关闭)
+ * 5 = 只唤醒 CH3, CH1/CH2 掉电 (2026-12-11 新增, SPI1/SPI2 关闭)
+ * 未唤醒的器件: EXTI line 屏蔽, SPI 时钟关闭, 上位机数据区填 0, 帧格式/帧率不变。
+ * 回退: 改成 0 重编译即可。 */
+#ifndef AD7767_POWERED_CH_MASK
+#define AD7767_POWERED_CH_MASK  0   /* 2026-12-15: 三路全上电转换; 只传输 CH1 由 COLLECT_CH_MASK=4 决定 */
+#endif
+
+/* 通道是否被唤醒: 统一用这个宏判断, 不要自己写 (MASK >> ch) —— MASK 是"档位
+ * 枚举"语义 (1=只CH2, 2=CH1+CH2), 不是位掩码, 两种解释会互串 (2026-12-10 实测:
+ * 按位掩码解释把 SPI2 关了, CH2 100% err_timeout, 0 帧输出)。
+ * InitAll / IMR / 组帧 / ProbeSpi 的所有判断都必须走本宏。 */
+#if (AD7767_POWERED_CH_MASK == 1U)
+#define AD7767_CH_POWERED(ch)   ((ch) == AD7767_CH2)
+#elif (AD7767_POWERED_CH_MASK == 2U)
+#define AD7767_CH_POWERED(ch)   ((ch) == AD7767_CH1 || (ch) == AD7767_CH2)
+#elif (AD7767_POWERED_CH_MASK == 3U)
+#define AD7767_CH_POWERED(ch)   ((ch) == AD7767_CH2 || (ch) == AD7767_CH3)
+#elif (AD7767_POWERED_CH_MASK == 4U)
+#define AD7767_CH_POWERED(ch)   ((ch) == AD7767_CH1)
+#elif (AD7767_POWERED_CH_MASK == 5U)
+#define AD7767_CH_POWERED(ch)   ((ch) == AD7767_CH3)
+#else
+#define AD7767_CH_POWERED(ch)   1
+#endif
+
+/* ---- 数据收集档位 (2026-12-15): 与"是否上电转换"解耦 ----
+ * 器件全部照常转换(POWERED_CH_MASK=0), 但只有被"收集"的通道把块值送进锁定/组包链路。
+ * 目的: 对照实验"三片都转换 vs 只收一路数据", 判断 0.47Hz 是数据域还是模拟域引入。
+ * 档位枚举语义同 POWERED_CH_MASK (不是位掩码!): 1=只CH2, 2=CH1+CH2, 3=CH2+CH3,
+ *   4=只CH1, 5=只CH3, 0=全收。非收集通道的 DRDY/SPI 读/24点平均照常执行,
+ *   只是 close_block 的结果不投递给应用(帧内该通道填 0)。
+ * 回退: 改成 0 即恢复三路全收。 */
+#ifndef AD7767_COLLECT_CH_MASK
+#define AD7767_COLLECT_CH_MASK  4   /* 2026-12-15: 只收 CH1; CH2/3 是否转换由 POWERED_CH_MASK 决定 */
+#endif
+#if (AD7767_COLLECT_CH_MASK == 1U)
+#define AD7767_CH_COLLECT(ch)   ((ch) == AD7767_CH2)
+#elif (AD7767_COLLECT_CH_MASK == 2U)
+#define AD7767_CH_COLLECT(ch)   ((ch) == AD7767_CH1 || (ch) == AD7767_CH2)
+#elif (AD7767_COLLECT_CH_MASK == 3U)
+#define AD7767_CH_COLLECT(ch)   ((ch) == AD7767_CH2 || (ch) == AD7767_CH3)
+#elif (AD7767_COLLECT_CH_MASK == 4U)
+#define AD7767_CH_COLLECT(ch)   ((ch) == AD7767_CH1)
+#elif (AD7767_COLLECT_CH_MASK == 5U)
+#define AD7767_CH_COLLECT(ch)   ((ch) == AD7767_CH3)
+#else
+#define AD7767_CH_COLLECT(ch)   1
+#endif
+
+/* 统一时基的主路: 必须是"被唤醒"的通道。0/1/2/3 四档都含 CH2, 沿用 CH2
+ * (PH12/EXTI12, 新板上 late=0 最干净); 单通道档位下主路跟着该通道走。
+ * 若主路落在掉电通道上, account_trigger 会对每路提前 return -> 没有任何通道
+ * 计数 -> 1ms 块永不产生 -> w2_point_cnt 不涨 -> 100ms 后 stream_stalled,
+ * 表现为"一帧都没有"(2026-12-11)。 */
+#if (AD7767_POWERED_CH_MASK == 4U)
+#define AD7767_TIMEBASE_MASTER_CH  AD7767_CH1
+#elif (AD7767_POWERED_CH_MASK == 5U)
+#define AD7767_TIMEBASE_MASTER_CH  AD7767_CH3
+#else
+#define AD7767_TIMEBASE_MASTER_CH  AD7767_CH2
+#endif
 
 /* 移位用无符号右移实现: 负数的补码高位全是 1, 逻辑右移 = 算术右移(floor),
  * 但行为完全由标准定义, 不依赖"负数右移是算术的"这一实现定义行为。 */
@@ -147,7 +229,8 @@ typedef struct{
     volatile uint32_t err_timeout;
     volatile uint32_t blk_drop;
     volatile uint32_t trig_total;
-    volatile uint32_t skip;         /* CH1 专用: tick 落在 DRDY 高电平(t5)里 -> 本次不读 */
+    volatile uint32_t skip;         /* 恒为 0。保留仅为 0x1A 统计帧的协议兼容
+                                     * (旧 TIM6 轮询路径才会累加; 三路 EXTI 下永不发生) */
     volatile uint32_t blk_start_cyc;
     volatile uint32_t blk_dur_cyc;
     volatile uint32_t blk_dur_min;
@@ -202,13 +285,13 @@ typedef struct {
     uint8_t  win_cnt;                            /* 已完成窗口数 */
 } AD7767_SyncDiag_t;
 
-/* 把 CH3 的 DRDY 脚配成输入上拉。默认 GPIOA/PIN15(硬件现状);
- * 以后把 DRDY 飞到 PE8 后, 只需在启动阶段调一次 SyncSetCh3Pin(GPIOE, GPIO_PIN_8)。 */
+/* 诊断初始化: 只使能 GPIOA/GPIOE 时钟, **不重配引脚模式**
+ * (三路 DRDY 的输入/上拉/EXTI 全部由 CubeMX 生成的 gpio.c 负责)。
+ * CH3 的诊断引脚固定 PA15, 由 s_sync_ch3_port/pin 的静态初值给出。 */
 void AD7767_SyncInit(void);
-void AD7767_SyncSetCh3Pin(GPIO_TypeDef *port, uint16_t pin);
 
 /* 开始/停止诊断。Start 会清统计并把 EXTI->IMR 收窄到只留 PH12;
- * Stop 恢复 PG15/PE8 的 IMR 位并清 PR 残留。
+ * Stop 恢复 CH1/CH3 的 IMR 位并清 PR 残留。
  * 调用方(tcp_echoserver)必须先 w2_pipeline_pause(), 否则采集与诊断互相干扰。 */
 void AD7767_SyncStart(void);
 void AD7767_SyncStop(void);
@@ -233,20 +316,10 @@ int32_t AD7767_Sign24(uint32_t raw);
 int32_t AD7767_ToMicroVolt(uint32_t raw);
 uint8_t AD7767_DrdyIsLow(uint8_t ch);
 
-/* 覆盖某一路的"DRDY 电平检查"引脚(只影响电平判断, 不改它的 EXTI 配置)。
- * 用途: CH3 的 DRDY 硬件接在 PA15, 但 s_dev[CH3] 里登记的是 PE8;
- *       共享触发模式下必须让两处电平门控指向 PA15, 否则会被判成 NOT_READY。 */
-void AD7767_SetDrdyPin(uint8_t ch, GPIO_TypeDef *port, uint16_t pin);
-
 void AD7767_DwtInit(void);
 uint32_t AD7767_NowCycles(void);
 AD7767_Status_t AD7767_ReadRaw24Isr(uint8_t ch, uint32_t *raw);
 void AD7767_OnDrdyPin(uint16_t gpio_pin);
-void AD7767_Ch1TickIsr(void);
-/* CH1 的读节拍源 TIM6 (31.25us): 裸寄存器配置, 不依赖 CubeMX 生成代码。
- * 命令路径要独占 SPI 时用 Stop/Start 成对关开。 */
-void AD7767_Ch1TickStart(void);
-void AD7767_Ch1TickStop(void);
 
 /* 块到达回调: 每路每 1ms 出块时调用一次 (中断上下文, 必须短小)。
  * 上层(应用)用它把 24bit 数据点搬进自己的帧缓冲, 驱动不直接操作应用内存。 */
